@@ -3,24 +3,36 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "exports": "./dist/module.js",
+  "files": [
+    "dist",
+    "src/runtime"
+  ],
   "engines": {
     "node": "^22.22.0 || ^24.15.0 || >=26.0.0"
   },
   "scripts": {
+    "db:seed": "node playground/scripts/seed.ts",
     "dev": "nuxt dev playground --host 127.0.0.1",
     "dev:prepare": "nuxt prepare playground",
     "dev:build": "nuxt build playground",
+    "prepare": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit && nuxt typecheck playground"
   },
   "dependencies": {
-    "@nuxt/kit": "npm:@nuxt/kit-nightly@5.0.0-2612101902-c8b9067"
+    "@nuxt/kit": "npm:@nuxt/kit-nightly@5.0.0-2612101902-c8b9067",
+    "typescript": "^6.0.3"
+  },
+  "peerDependencies": {
+    "vue": "^3.5.47"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "drizzle-orm": "1.0.0-rc.6",
     "nitro": "3.0.261103-rc",
     "nuxt": "npm:nuxt-nightly@5.0.0-2612101902-c8b9067",
-    "typescript": "^6.0.3",
     "vue": "^3.5.47",
+    "vue-router": "^5.6.1",
     "vue-tsc": "^3.4.1"
   }
 }

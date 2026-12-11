@@ -1,7 +1,7 @@
 import { createError, useNuxtApp, useRequestEvent } from 'nuxt/app'
 import { getCurrentInstance } from 'vue'
 import { stateScopes } from '../state-scope.js'
-import { actionRenderKey, storeInstance, type ActionRender, type DraftChange } from './snapshots.js'
+import { actionRenderKey, storeInstance, type ActionRender, type ClientCall, type DraftChange } from './snapshots.js'
 
 type ClientState = Record<string, { value: unknown }>
 
@@ -11,8 +11,12 @@ export function useServerActions() {
   const instance = getCurrentInstance()
   const island = app.ssrContext?.islandContext
   const draft = Object.create(null) as Record<string, unknown>
+  let clientCalls: ClientCall[] | undefined
+  function queueClientCall(index: number, ...args: unknown[]) {
+    clientCalls?.push({ index, args: JSON.parse(JSON.stringify(args)) as unknown[] })
+  }
   if (!event || !instance || !island || !event.url.pathname.startsWith('/__nuxt_island/')) {
-    return { id: undefined, name: undefined, clientState: undefined, draft, bind: <T>(_name: string, value: T) => value, async finish() {} }
+    return { id: undefined, name: undefined, island: undefined, clientState: undefined, draft, queueClientCall, bind: <T>(_name: string, value: T) => value, async finish() {} }
   }
 
   const route = event.url.pathname + event.url.search
@@ -27,7 +31,9 @@ export function useServerActions() {
   const component = {
     id,
     name: island.name,
+    island: event.url.pathname,
     draft,
+    queueClientCall,
     clientState: undefined as string | undefined,
     bind<T extends { value: unknown }>(name: string, value: T): T {
       if (resume && Object.hasOwn(resume.changes, name)) {
@@ -40,6 +46,7 @@ export function useServerActions() {
       const clientKeys = Object.keys(clientState)
       const readClientState = () => JSON.stringify(Object.fromEntries(Object.entries(clientState).map(([key, field]) => [key, field.value])))
       let draftChanges: DraftChange[] = []
+      const calls: ClientCall[] = []
       if (resume) {
         const action = resume.action
         const handler = action !== null && Object.hasOwn(handlers, action) ? handlers[action] : undefined
@@ -52,7 +59,12 @@ export function useServerActions() {
         if (handler) {
           Object.assign(draft, JSON.parse(readClientState()))
           const before = new Map(clientKeys.map(key => [key, JSON.stringify(draft[key])]))
-          await app.runWithContext(() => handler(...resume.args))
+          clientCalls = calls
+          try {
+            await app.runWithContext(() => handler(...resume.args))
+          } finally {
+            clientCalls = undefined
+          }
           draftChanges = clientKeys.map(key => ({ key, before: before.get(key), after: JSON.stringify(draft[key]) }))
             .filter(change => change.before !== change.after)
         }
@@ -71,7 +83,7 @@ export function useServerActions() {
 
       event.res.headers.set('cache-control', 'no-store')
       if (resume) {
-        resume.next = { snapshot, clientState: renderedClientState, draftChanges }
+        resume.next = { snapshot, clientState: renderedClientState, draftChanges, clientCalls: calls }
       } else if (snapshot.actions.length || snapshot.liveKeys.length) {
         storeInstance(id, { route, snapshot, updatedAt: Date.now(), pending: false })
       }

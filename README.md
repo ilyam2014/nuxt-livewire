@@ -2,19 +2,27 @@
 
 ## Русский
 
-Экспериментальный модуль для интерактивных серверных компонентов `.server.vue` в Nuxt 5. Вдохновлён Laravel Livewire.
+Экспериментальный модуль для интерактивных серверных компонентов и страниц `.server.vue` в Nuxt 5. Вдохновлён Laravel Livewire.
+
+[Документация](docs/README.md) · [Быстрый старт](docs/quickstart.md)
 
 - `state()` хранит состояние компонента. `$state` меняет черновик в браузере, а серверный экшн применяет изменения.
+- Именованные обработчики событий выполняются на сервере. `js()` запускает колбэк в браузере после экшна.
 - `v-model` отправляет изменения с ближайшим экшном. `v-model.live.debounce.500ms` синхронизирует поле автоматически после паузы.
-- `v-for` обновляет HTML-строки из реактивного состояния в браузере. В playground есть примеры форм, списков и серверных экшнов.
+- `v-for` обновляет HTML-строки из реактивного состояния в браузере.
+- Вложенный обычный `.vue` получает обновления через `:entry="$state.entry"` сразу в браузере. По умолчанию он рендерится на сервере. Атрибут `client-only` или суффикс `.client.vue` включает рендеринг только в браузере, а слот `#fallback` задаёт плейсхолдер.
 
 ## English
 
-An experimental Nuxt 5 module for interactive `.server.vue` components, inspired by Laravel Livewire.
+An experimental Nuxt 5 module for interactive `.server.vue` components and pages, inspired by Laravel Livewire.
+
+[Documentation (Russian)](docs/README.md) · [Quickstart (Russian)](docs/quickstart.md)
 
 - `state()` holds component state. `$state` edits a browser draft that the next server action applies.
+- Named event handlers run on the server. `js()` runs a browser callback after the action.
 - `v-model` syncs changes on the next action. `v-model.live.debounce.500ms` syncs the field automatically after a pause.
-- `v-for` updates HTML rows from reactive state in the browser. The playground demonstrates forms, lists, and server actions.
+- `v-for` updates HTML rows from reactive state in the browser.
+- A nested `.vue` receives prop updates from bindings such as `:entry="$state.entry"` immediately in the browser. It renders on the server by default. Use `client-only` or the `.client.vue` suffix to mount it in the browser and `#fallback` to provide a placeholder.
 
 ## Локальный запуск / Run locally
 

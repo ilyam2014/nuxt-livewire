@@ -1,5 +1,5 @@
 import ts from 'typescript'
-import { compileTemplate } from 'vue/compiler-sfc'
+import { compileTemplate, MagicString, type BindingMetadata } from 'vue/compiler-sfc'
 
 export function bindingNames(pattern: string) {
   const file = parseJavaScript(`(${pattern}) => {}`)
@@ -54,14 +54,33 @@ export function compileListTemplate(source: string, index: number, filename: str
   return compileClientTemplate(source, `__renderList${index}`, filename, lang, true)
 }
 
-function compileClientTemplate(source: string, name: string, filename: string, lang?: string, insideVue = false) {
+export function compileChildTemplate(
+  source: string,
+  index: number,
+  filename: string,
+  lang: string | undefined,
+  components: Iterable<string>,
+  capture: (name: string, expression: string) => string | undefined,
+) {
+  const bindings = Object.fromEntries([...components].map(name => [name, 'setup-const' as BindingMetadata[string]]))
+  return compileClientTemplate(source, `__renderChild${index}`, filename, lang, true, { bindings, capture })
+}
+
+function compileClientTemplate(
+  source: string,
+  name: string,
+  filename: string,
+  lang?: string,
+  insideVue = false,
+  child?: { bindings: BindingMetadata, capture: (name: string, expression: string) => string | undefined },
+) {
   const isTS = lang === 'ts' || lang === 'tsx'
   const { code, errors } = compileTemplate({
     source,
     filename,
     id: 'server-action-events',
     transformAssetUrls: false,
-    compilerOptions: { cacheHandlers: false, hoistStatic: false, isTS, expressionPlugins: isTS ? ['typescript'] : [] },
+    compilerOptions: { bindingMetadata: child?.bindings, cacheHandlers: false, hoistStatic: false, isTS, expressionPlugins: isTS ? ['typescript'] : [] },
   })
   if (errors.length) {
     const message = errors.map(error => typeof error === 'string' ? error : error.message).join('\n')
@@ -71,21 +90,52 @@ function compileClientTemplate(source: string, name: string, filename: string, l
   const file = parseJavaScript(code)
   const helpers = new Set<string>()
   const references = new Set<string>()
+  const eventReferences = new Set<string>()
   const magicState = new Set<string>()
+  const output = new MagicString(code)
   let render = ''
 
-  function visit(node: ts.Node) {
+  function contextAccess(node: ts.Node): { name: string, expression: string } | undefined {
+    const access = propertyAccess(node)
+    if (!access) return
+    if (ts.isIdentifier(access.receiver) && access.receiver.text === '_ctx') return { name: access.key, expression: access.key }
+    const parent = contextAccess(access.receiver)
+    if (parent) return { name: parent.name, expression: parent.expression + code.slice(access.receiver.end, node.end) }
+  }
+
+  function visit(node: ts.Node, isEvent = false) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === '_toHandlers') {
+      for (const argument of node.arguments) visit(argument, true)
+      return
+    }
+    if (ts.isPropertyAssignment(node)) {
+      const { name, initializer } = node
+      const eventProp = (ts.isIdentifier(name) || ts.isStringLiteral(name)) && /^on[^a-z]/.test(name.text) && name.text !== 'onUpdate:modelValue'
+      const dynamicEvent = ts.isComputedPropertyName(name) && /\b_toHandlerKey\(/.test(name.expression.getText(file))
+      visit(name, isEvent)
+      visit(initializer, isEvent || eventProp || dynamicEvent)
+      return
+    }
     const access = propertyAccess(node)
     if (access) {
+      const context = child && contextAccess(node)
+      const captured = child && context && child.capture(context.name, context.expression)
+      if (captured) {
+        output.overwrite(node.getStart(file), node.end, `_ctx[${JSON.stringify(captured)}]`)
+        return
+      }
       const { receiver, key } = access
-      if (ts.isIdentifier(receiver) && receiver.text === '_ctx') references.add(key)
+      if (ts.isIdentifier(receiver) && (receiver.text === '_ctx' || receiver.text === '$setup')) {
+        references.add(key)
+        if (isEvent) eventReferences.add(key)
+      }
 
       const parent = propertyAccess(receiver)
       if (parent?.key === '$state' && ts.isIdentifier(parent.receiver) && parent.receiver.text === '_ctx') {
         magicState.add(key)
       }
     }
-    ts.forEachChild(node, visit)
+    ts.forEachChild(node, childNode => visit(childNode, isEvent))
   }
 
   for (const statement of file.statements) {
@@ -98,13 +148,13 @@ function compileClientTemplate(source: string, name: string, filename: string, l
         }
       }
     } else if (ts.isFunctionDeclaration(statement) && statement.name?.text === 'render') {
-      render = statement.getText(file).replace(/^export function render\b/, `function ${name}`)
-      if (insideVue) render = render.replace(/\b_withDirectives(?=\()/g, '__withListDirectives')
       visit(statement)
+      render = output.slice(statement.getStart(file), statement.end).replace(/^export function render\b/, `function ${name}`)
+      if (insideVue) render = render.replace(/\b_withDirectives(?=\()/g, '__withListDirectives')
     }
   }
   if (!render) throw new Error(`Could not compile the client template in ${filename}`)
-  return { render, helpers, references, magicState }
+  return { render, helpers, references, eventReferences, magicState }
 }
 
 function parseJavaScript(source: string) {

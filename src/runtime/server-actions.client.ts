@@ -1,13 +1,13 @@
 import { defineNuxtPlugin, useRuntimeConfig } from 'nuxt/app'
-import { isRef, patchProp, reactive, shallowRef, toDisplayString, unref, watchEffect } from 'vue'
+import { createStaticVNode, defineComponent, h, hydrate, isRef, patchProp, reactive, render as renderVue, shallowRef, Suspense, toDisplayString, unref, watchEffect } from 'vue'
 import clientModules from '#server-action-clients'
 import { snapshotEventArguments } from './event-arguments.client.js'
 import { updateFormModel } from './form-model.client.js'
 import { collectLiveChanges, preserveLocalEdits, snapshotValue, type ModelPath } from './live-model.client.js'
-import { findListEnd, listSelector, patchServerDom } from './server-dom.client.js'
+import { childSelector, findListEnd, listSelector, manageChild, patchServerDom } from './server-dom.client.js'
 import { mountServerList } from './server-list.client.js'
 import { trackServerWrites } from './server-state.client.js'
-import type { DraftChange } from './server/snapshots.js'
+import type { ClientCall, DraftChange } from './server/snapshots.js'
 
 const rootSelector = '[data-server-state]'
 const eventSelector = '[data-server-events]'
@@ -90,6 +90,7 @@ export default defineNuxtPlugin((app) => {
   type BindingData = { index: string, scope: string }
   const listeners = new WeakMap<Element, { instance: Instance, update(data: BindingData, refresh: boolean): void, stop(): void }>()
   const lists = new WeakMap<HTMLElement, { instance: Instance, data: BindingData, view: ReturnType<typeof mountServerList> }>()
+  const children = new WeakMap<HTMLElement, { instance: Instance, index: string, scope: string, update(scope: string): void, stop(): void }>()
 
   function getInstance(root: HTMLElement, id: string) {
     const mounted = instances.get(root)
@@ -158,7 +159,9 @@ export default defineNuxtPlugin((app) => {
       })
       if (!response.ok) throw new Error(`Server action failed with HTTP ${response.status}`)
 
-      const { html, clientState, draftChanges } = await response.json() as { html: string, clientState: State, draftChanges?: DraftChange[] }
+      const { html, clientState, draftChanges, clientCalls = [] } = await response.json() as {
+        html: string, clientState: State, draftChanges?: DraftChange[], clientCalls?: ClientCall[],
+      }
       const root = current.element.value.deref()
       if (!root?.isConnected) return
 
@@ -187,6 +190,15 @@ export default defineNuxtPlugin((app) => {
       patchServerDom(root, next)
       renderStateText(root, current.state)
       scanBindings(root, true)
+      for (const { index, args } of clientCalls) {
+        const script = current.client?.scripts?.[index]
+        if (!script) continue
+        try {
+          void Promise.resolve(app.runWithContext(() => script(...args))).catch(console.error)
+        } catch (error) {
+          console.error(error)
+        }
+      }
     }).catch((error: unknown) => {
       console.error(error)
     })
@@ -280,9 +292,64 @@ export default defineNuxtPlugin((app) => {
     }
   }
 
+  function bindChild(host: HTMLElement) {
+    const root = host.closest<HTMLElement>(rootSelector)
+    const id = root?.dataset.serverState
+    const index = host.dataset.serverChild
+    if (!root || !id || index === undefined) {
+      children.get(host)?.stop()
+      return
+    }
+
+    const instance = getInstance(root, id)
+    const client = instance.client
+    const render = client?.children?.[Number(index)]
+    if (!client || !render) return
+
+    const scope = host.dataset.serverChildScope ?? '{}'
+    const mounted = children.get(host)
+    if (mounted?.instance === instance && mounted.index === index) {
+      if (mounted.scope !== scope) mounted.update(scope)
+      return
+    }
+    mounted?.stop()
+
+    const context = shallowRef(eventContext(JSON.parse(scope) as State, instance.state, instance.serverState, client.bindings))
+    const cache: unknown[] = []
+    const view = defineComponent({ setup: () => () => render(context.value, cache, undefined, context.value) })
+    const clientOnly = host.hasAttribute('data-server-child-only')
+    const fallback = clientOnly && host.childNodes.length ? createStaticVNode(host.innerHTML, host.childNodes.length) : undefined
+    const vnode = h(Suspense, null, { default: () => h(view), fallback: () => fallback })
+    vnode.appContext = app.vueApp._context
+
+    const unmanage = manageChild(host)
+    const registration = {
+      instance, index, scope,
+      update(next: string) {
+        registration.scope = next
+        context.value = eventContext(JSON.parse(next) as State, instance.state, instance.serverState, client.bindings)
+      },
+      stop() {
+        children.delete(host)
+        unmanage()
+        renderVue(null, host)
+      },
+    }
+    children.set(host, registration)
+
+    if (!clientOnly && host.hasChildNodes()) hydrate(vnode as Parameters<typeof hydrate>[0], host)
+    else {
+      host.replaceChildren()
+      renderVue(vnode, host)
+    }
+  }
+
   function scanBindings(parent: Document | Element, refresh = false) {
     if (parent instanceof HTMLElement && parent.matches(listSelector)) bindList(parent)
     for (const list of parent.querySelectorAll<HTMLElement>(listSelector)) bindList(list)
+
+    if (parent instanceof HTMLElement && parent.matches(childSelector)) bindChild(parent)
+    for (const child of parent.querySelectorAll<HTMLElement>(childSelector)) bindChild(child)
 
     if (parent instanceof Element && parent.matches(eventSelector)) bindEvents(parent, refresh)
     for (const element of parent.querySelectorAll(eventSelector)) bindEvents(element, refresh)
@@ -294,6 +361,7 @@ export default defineNuxtPlugin((app) => {
       for (const record of records) {
         if (record.type === 'attributes' && record.target instanceof Element) {
           if (record.attributeName?.startsWith('data-server-loop') && record.target instanceof HTMLElement) bindList(record.target)
+          else if (record.attributeName?.startsWith('data-server-child') && record.target instanceof HTMLElement) bindChild(record.target)
           else bindEvents(record.target)
           continue
         }
@@ -303,6 +371,8 @@ export default defineNuxtPlugin((app) => {
           for (const child of node.querySelectorAll(eventSelector)) listeners.get(child)?.stop()
           if (node instanceof HTMLElement && lists.has(node)) unmountList(node)
           for (const list of node.querySelectorAll<HTMLElement>(listSelector)) unmountList(list)
+          if (node instanceof HTMLElement) children.get(node)?.stop()
+          for (const child of node.querySelectorAll<HTMLElement>(childSelector)) children.get(child)?.stop()
         }
         for (const node of record.addedNodes) {
           if (node instanceof Element && node.isConnected) scanBindings(node)
@@ -313,7 +383,7 @@ export default defineNuxtPlugin((app) => {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['data-server-events', 'data-server-event-scope', 'data-server-loop', 'data-server-loop-scope'],
+      attributeFilter: ['data-server-events', 'data-server-event-scope', 'data-server-loop', 'data-server-loop-scope', 'data-server-child', 'data-server-child-scope'],
     })
   })
 })

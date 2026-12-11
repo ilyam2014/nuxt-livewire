@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import EntryPreview from './EntryPreview.vue'
+import ModuleSummary from './ModuleSummary.server.vue'
+
 type Entry = { id: string, value: string | number }
 
 const count = state(1)
@@ -7,25 +10,10 @@ const serverEntryCount = computed(() => test.value.length)
 const entry = state('')
 const liveNote = state('')
 const noteOnServer = computed(() => liveNote.value)
+const browserCrypto = globalThis.crypto
 
 function increment() {
   count.value++
-}
-
-function addTestValue(value: string | number = Math.random()) {
-  $state.test.push({ id: crypto.randomUUID(), value })
-}
-
-function removeTestValue(id: string) {
-  $state.test = $state.test.filter((item: Entry) => item.id !== id)
-}
-
-function addFromInput() {
-  const value = $state.entry
-  if (!value) return
-
-  addTestValue(value)
-  $state.entry = ''
 }
 </script>
 
@@ -39,22 +27,22 @@ function addFromInput() {
       <ul>
         <li v-for="item in test" :key="item.id">
           {{ item.value }}
-          <button type="button" @click="removeTestValue(item.id)">Remove</button>
+          <button type="button" @click="$state.test = $state.test.filter((entryItem: Entry) => entryItem.id !== item.id)">Remove</button>
         </li>
       </ul>
       <label>
         Entry
-        <input type="text" v-model.trim="entry" @keyup.enter="addFromInput">
+        <input type="text" v-model.trim="entry" @keyup.enter="() => {
+          if (!$state.entry) return
+          $state.test.push({ id: browserCrypto.randomUUID(), value: $state.entry })
+          $state.entry = ''
+        }">
       </label>
-      <button type="button" @click="addTestValue()">Add random entry</button>
-      <p>Entries seen by server: {{ serverEntryCount }}</p>
-      <p>Submitted entry <output>{{ entry || '—' }}</output></p>
+      <button type="button" @click="$state.test.push({ id: browserCrypto.randomUUID(), value: Math.random() })">Add random entry</button>
+      <EntryPreview label="Live preview (SSR)" :entry="entry" :entry-count="serverEntryCount" />
+
+      <ModuleSummary :entry-count="serverEntryCount" :submitted-entry="entry" />
     </div>
-    <label>
-      Live note
-      <input type="text" v-model.live.debounce.500ms="$state.liveNote">
-    </label>
-    <p>{{ entry }}</p>
-    <p>Live note on server <output>{{ noteOnServer || '—' }}</output></p>
+
   </main>
 </template>

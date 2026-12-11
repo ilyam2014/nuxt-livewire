@@ -1,30 +1,28 @@
-import { createResolver } from '@nuxt/kit'
+import { createResolver, useNuxt } from '@nuxt/kit'
 
 const { resolve } = createResolver(import.meta.url)
-const modulePath = resolve('../src/module.ts')
 const moduleFiles = [
-  modulePath,
+  resolve('../src/module.ts'),
   resolve('../src/server-event-transform.ts'),
   resolve('../src/component-script.ts'),
-  resolve('../src/state-mutations.ts'),
   resolve('../src/event-template.ts'),
 ]
 
 export default defineNuxtConfig({
-  modules: [
-    modulePath,
-    (_options, nuxt) => {
-      if (!nuxt.options.dev) return
-
-      nuxt.hook('builder:watch', (_event, path) => {
-        if (moduleFiles.includes(resolve(nuxt.options.srcDir, path))) {
-          // Node caches the module, so running setup again requires a fresh process.
-          return nuxt.callHook('restart', { hard: true })
-        }
-      })
-    },
-  ],
+  modules: ['../src/module.ts'],
+  runtimeConfig: {
+    playgroundDatabasePath: resolve('./.data/playground.sqlite'),
+  },
   watch: moduleFiles,
+  hooks: {
+    'builder:watch'(_event, path) {
+      const nuxt = useNuxt()
+      if (moduleFiles.includes(resolve(nuxt.options.srcDir, path))) {
+        // Restart before Nuxt's default reload can reuse the cached module.
+        return nuxt.callHook('restart', { hard: true })
+      }
+    },
+  },
   app: {
     head: {
       title: 'nuxt-livewire playground',

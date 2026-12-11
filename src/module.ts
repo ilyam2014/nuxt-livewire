@@ -1,46 +1,92 @@
-import { addImports, addPlugin, addServerHandler, addTypeTemplate, addVitePlugin, createResolver, defineNuxtModule } from '@nuxt/kit'
-import { serverEventPlugin } from './server-event-transform.ts'
+import { isBuiltin } from 'node:module'
+import { dirname, isAbsolute, relative, resolve as resolvePath, sep } from 'node:path'
+import { addImports, addPlugin, addServerHandler, addTypeTemplate, addVitePlugin, createResolver, defineNuxtModule, resolveAlias } from '@nuxt/kit'
+import { manifestId, serverEventPlugin } from './server-event-transform.ts'
 
 export default defineNuxtModule({
   meta: { name: 'nuxt-livewire' },
   setup(_options, nuxt) {
     const { resolve } = createResolver(import.meta.url)
+    const runtimeDir = resolve('../src/runtime')
 
-    addImports([
-      { name: 'useModuleMessage', from: resolve('./runtime/composables/useModuleMessage') },
-      { name: 'state', from: resolve('./runtime/composables/state') },
-    ])
+    addImports({ name: 'state', from: resolve(runtimeDir, 'composables/state') })
 
-    nuxt.options.alias['#server-action-runtime'] = resolve('./runtime/server/actions.ts')
-    nuxt.options.alias['#server-action-model'] = resolve('./runtime/form-model.client.ts')
+    nuxt.options.alias['#server-action-runtime'] = resolve(runtimeDir, 'server/actions.ts')
+    nuxt.options.alias['#server-action-model'] = resolve(runtimeDir, 'form-model.client.ts')
     const components = new Map<string, string>()
+    const clientComponents = new Map<string, string>()
     nuxt.hook('components:extend', (entries) => {
       components.clear()
+      clientComponents.clear()
       for (const entry of entries) {
+        const path = entry.filePath.replaceAll('\\', '/')
         if (entry.mode === 'server' && entry.filePath.endsWith('.server.vue')) {
-          components.set(entry.pascalName, entry.filePath.replaceAll('\\', '/'))
+          components.set(entry.pascalName, path)
+        } else if (entry.mode !== 'server' && path.endsWith('.vue') && (!entry.export || entry.export === 'default') &&
+          (entry.mode === 'all' || !clientComponents.has(entry.pascalName))) {
+          clientComponents.set(entry.pascalName, path)
         }
       }
     })
-    addVitePlugin(serverEventPlugin(components))
+    function getServerPages() {
+      const serverPages = new Map<string, string>()
+      const pages = [...(nuxt.apps.default?.pages ?? [])]
+      for (const page of pages) {
+        if (page.children) pages.push(...page.children)
+        if (page.mode === 'server' && page.name && page.file?.endsWith('.server.vue')) {
+          serverPages.set(`page_${page.name}`, page.file.replaceAll('\\', '/'))
+        }
+      }
+      return serverPages
+    }
+    function isServerImport(specifier: string, importer: string) {
+      if (isBuiltin(specifier) || specifier.startsWith('#server/') || specifier === 'nuxt/server' || /^nitro(?:\/|$)/.test(specifier)) return true
+
+      const path = resolveAlias(specifier, nuxt.options.alias)
+      if (/\.server(?:\.[^/]+)?$/.test(path)) return true
+      if (!path.startsWith('.') && !isAbsolute(path)) return false
+
+      const serverDir = resolvePath(nuxt.options.rootDir, nuxt.options.serverDir || 'server')
+      const fromServerDir = relative(serverDir, resolvePath(dirname(importer), path))
+      return !isAbsolute(fromServerDir) && fromServerDir !== '..' && !fromServerDir.startsWith(`..${sep}`)
+    }
+    addVitePlugin(serverEventPlugin(components, getServerPages, clientComponents, isServerImport))
+    nuxt.hook('vite:serverCreated', (server, { isClient }) => {
+      const client = server.environments.client
+      if (!isClient || !client) return
+
+      const readSources = () => JSON.stringify([...components, ...getServerPages()])
+      let sources = readSources()
+      nuxt.hook('app:templatesGenerated', () => {
+        const next = readSources()
+        if (next === sources) return
+        sources = next
+
+        const manifest = client.moduleGraph.getModuleById(manifestId)
+        if (!manifest) return
+        client.moduleGraph.invalidateModule(manifest)
+        client.hot.send({ type: 'full-reload' })
+      })
+    })
     addTypeTemplate({
       filename: 'types/server-action-state.d.ts',
       getContents: () => [
         'import "vue"',
         'declare global { const $state: Record<string, any> }',
+        'declare global { function js<Args extends unknown[]>(callback: (...args: Args) => unknown, ...args: Args): void }',
         'declare module "vue" { interface ComponentCustomProperties { $state: Record<string, any> } }',
         '',
       ].join('\n'),
     })
     addTypeTemplate({
       filename: 'types/server-action-clients.d.ts',
-      src: resolve('./runtime/client-modules.d.ts'),
+      src: resolve(runtimeDir, 'client-modules.d.ts'),
     })
-    addPlugin({ src: resolve('./runtime/server-actions.client.ts'), mode: 'client' })
+    addPlugin({ src: resolve(runtimeDir, 'server-actions.client.ts'), mode: 'client' })
     addServerHandler({
       route: '/api/_server-action',
       method: 'post',
-      handler: { nitro3: resolve('./runtime/server/action-handler.ts') },
+      handler: { nitro3: resolve(runtimeDir, 'server/action-handler.ts') },
     })
   },
 })

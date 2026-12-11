@@ -11,6 +11,11 @@ export interface DraftChange {
   after?: string
 }
 
+export interface ClientCall {
+  index: number
+  args: unknown[]
+}
+
 export interface ActionRender {
   id: string
   action: string | null
@@ -18,7 +23,7 @@ export interface ActionRender {
   previous: Snapshot
   changes: Record<string, unknown>
   args: unknown[]
-  next?: { snapshot: Snapshot, clientState: string, draftChanges: DraftChange[] }
+  next?: { snapshot: Snapshot, clientState: string, draftChanges: DraftChange[], clientCalls: ClientCall[] }
 }
 
 interface Instance {

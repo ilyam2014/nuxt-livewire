@@ -1,5 +1,7 @@
 export const listSelector = 'template[data-server-loop]'
+export const childSelector = '[data-server-child]'
 const managedLists = new WeakMap<Node, Node>()
+const managedChildren = new WeakSet<Element>()
 
 export function findListEnd(start: Node) {
   if (!(start instanceof HTMLTemplateElement) || !start.matches(listSelector)) return
@@ -15,8 +17,14 @@ export function manageList(start: Node, end: Node) {
   return () => managedLists.delete(start)
 }
 
-export function patchServerDom(current: Element, next: Element) {
+export function manageChild(host: Element) {
+  managedChildren.add(host)
+  return () => managedChildren.delete(host)
+}
+
+export function patchServerDom(current: Element, next: Element, island = current.getAttribute('data-server-island')) {
   patchAttributes(current, next)
+  if (managedChildren.has(current)) return
 
   const children = [...next.childNodes]
   let cursor = current.firstChild
@@ -45,7 +53,11 @@ export function patchServerDom(current: Element, next: Element) {
       index = children.indexOf(incomingEnd, index + 1)
       cursor = currentEnd.nextSibling
     } else {
-      if (cursor instanceof Element && incoming instanceof Element) patchServerDom(cursor, incoming)
+      if (cursor instanceof Element && incoming instanceof Element) {
+        // A nested island with the same input has its own server snapshot and local draft.
+        const nestedIsland = cursor.getAttribute('data-server-island')
+        if (!nestedIsland || nestedIsland === island) patchServerDom(cursor, incoming, island)
+      }
       else if (cursor.nodeValue !== incoming.nodeValue) cursor.nodeValue = incoming.nodeValue
       cursor = cursor.nextSibling
     }
@@ -92,10 +104,14 @@ function moveBefore(parent: Element, start: Node, end: Node | undefined, anchor:
 
 function nodeKey(node: Node) {
   if (!(node instanceof Element)) return null
+  const child = node.getAttribute('data-server-child')
+  if (child !== null) return `child:${child}:${node.getAttribute('data-server-child-key') ?? ''}`
   const start = node.getAttribute('data-server-loop')
   if (start !== null) return `loop:${start}`
   const end = node.getAttribute('data-server-loop-end')
   if (end !== null) return `loop-end:${end}`
+  const island = node.getAttribute('data-server-island')
+  if (island !== null) return `island:${island}`
   return node.getAttribute('data-server-event-key') ?? node.getAttribute('id')
 }
 

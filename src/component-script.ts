@@ -1,5 +1,4 @@
 import ts from 'typescript'
-import { hasStateMutation } from './state-mutations.ts'
 
 type FunctionValue = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction
 
@@ -12,11 +11,13 @@ interface Binding {
 }
 
 const vueAutoImports = new Set(['computed', 'isRef', 'reactive', 'ref', 'shallowReactive', 'shallowRef', 'toRef', 'toRefs', 'unref'])
+const expressionGlobals = new Set(['Array', 'Boolean', 'Date', 'Intl', 'JSON', 'Math', 'Number', 'Object', 'String', 'undefined'])
 
-export function analyzeComponentScript(source: string, lang?: string) {
+export function analyzeComponentScript(source: string, lang: string | undefined, isServerImport: (specifier: string) => boolean) {
   const file = ts.createSourceFile(`component.${lang ?? 'js'}`, source, ts.ScriptTarget.Latest, true)
   const bindings = new Map<string, Binding>()
   const serverValues = new Set<string>()
+  const componentImports = new Map<string, string>()
 
   function recordServerValue(name: ts.BindingName) {
     if (ts.isIdentifier(name)) serverValues.add(name.text)
@@ -47,6 +48,9 @@ export function analyzeComponentScript(source: string, lang?: string) {
     } else if (ts.isImportDeclaration(statement) && statement.importClause) {
       const { name, namedBindings } = statement.importClause
       if (name) bindings.set(name.text, { name, statement })
+      if (name && !statement.importClause.isTypeOnly && ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text.endsWith('.vue')) {
+        componentImports.set(name.text, statement.moduleSpecifier.text)
+      }
       if (namedBindings && ts.isNamespaceImport(namedBindings)) {
         bindings.set(namedBindings.name.text, { name: namedBindings.name, statement })
       } else if (namedBindings) {
@@ -66,6 +70,62 @@ export function analyzeComponentScript(source: string, lang?: string) {
     const host = ts.createCompilerHost(options)
     host.getSourceFile = name => name === file.fileName ? file : undefined
     return checker = ts.createProgram([file.fileName], options, host).getTypeChecker()
+  }
+
+  function referencedBinding(node: ts.Identifier) {
+    const binding = bindings.get(node.text)
+    if (!binding) return
+
+    const checker = getChecker()
+    const symbol = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+      ? checker.getShorthandAssignmentValueSymbol(node.parent)
+      : checker.getSymbolAtLocation(node)
+    if (symbol && symbol === checker.getSymbolAtLocation(binding.name)) return binding
+  }
+
+  function isClientScriptCall(node: ts.CallExpression) {
+    return ts.isIdentifier(node.expression) && node.expression.text === 'js' && !getChecker().getSymbolAtLocation(node.expression)
+  }
+
+  const clientScripts: Array<{ call: ts.CallExpression, callback: ts.ArrowFunction | ts.FunctionExpression }> = []
+  function collectClientScripts(node: ts.Node) {
+    if (ts.isCallExpression(node) && isClientScriptCall(node)) {
+      const callback = node.arguments[0]
+      if (!callback || (!ts.isArrowFunction(callback) && !ts.isFunctionExpression(callback))) {
+        throw new Error('js() expects an inline callback followed by any arguments to pass to the browser.')
+      }
+      let context: ts.Node = node.parent
+      while (!ts.isSourceFile(context) && !ts.isFunctionLike(context)) context = context.parent
+      if (ts.isSourceFile(context)) throw new Error('Call js() from a server handler.')
+
+      clientScripts.push({ call: node, callback })
+      for (const argument of node.arguments.slice(1)) collectClientScripts(argument)
+      return
+    }
+    ts.forEachChild(node, collectClientScripts)
+  }
+  collectClientScripts(file)
+
+  function usesServerImport(binding: Binding, serverActions: Set<string>, visited = new Set<Binding>()): boolean {
+    if (binding.isState || serverActions.has(binding.name.text) || visited.has(binding)) return false
+    if (ts.isImportDeclaration(binding.statement)) {
+      const { moduleSpecifier } = binding.statement
+      return ts.isStringLiteral(moduleSpecifier) && isServerImport(moduleSpecifier.text)
+    }
+
+    const source = binding.handler ?? binding.declaration?.initializer
+    if (!source) return false
+
+    visited.add(binding)
+    function findServerImport(node: ts.Node): true | undefined {
+      if (ts.isTypeNode(node)) return
+      if (ts.isIdentifier(node)) {
+        const dependency = referencedBinding(node)
+        if (dependency && usesServerImport(dependency, serverActions, visited)) return true
+      }
+      return ts.forEachChild(node, findServerImport)
+    }
+    return findServerImport(source) === true
   }
 
   function usesState(name: string, visited = new Set<string>()): boolean {
@@ -92,18 +152,78 @@ export function analyzeComponentScript(source: string, lang?: string) {
     return reads(source) === true
   }
 
-  function clientCode(references: Set<string>, fromTemplate: Set<string>, renders: string[], lists: string[], helpers: Set<string>) {
+  function canReplay(name: string, visited = new Set<string>()): boolean {
+    if (stateNames.has(name) || visited.has(name)) return true
+    const binding = bindings.get(name)
+    if (!binding) return vueAutoImports.has(name) || expressionGlobals.has(name)
+    if (ts.isImportDeclaration(binding.statement)) {
+      return ts.isStringLiteral(binding.statement.moduleSpecifier) && binding.statement.moduleSpecifier.text === 'vue'
+    }
+    const initializer = binding.declaration?.initializer ?? binding.handler?.body
+    if (!initializer) return false
+
+    visited.add(name)
+    const checker = getChecker()
+    function readsServerValue(node: ts.Node): true | undefined {
+      if (ts.isTypeNode(node)) return
+      if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
+        const symbol = checker.getSymbolAtLocation(node)
+        const dependency = bindings.get(node.text)
+        if (dependency && symbol && symbol === checker.getSymbolAtLocation(dependency.name)) {
+          if (!canReplay(node.text, visited)) return true
+        } else if (serverValues.has(node.text) || (!symbol && node.text !== '$state' && !canReplay(node.text, visited))) {
+          return true
+        }
+      }
+      return ts.forEachChild(node, readsServerValue)
+    }
+    return !readsServerValue(initializer)
+  }
+
+  function clientCode(
+    references: Set<string>,
+    eventReferences: Set<string>,
+    fromTemplate: Set<string>,
+    renders: string[],
+    lists: string[],
+    children: string[],
+    helpers: Set<string>,
+    autoComponents: Map<string, string>,
+  ) {
     const publicState = new Set([...fromTemplate].filter(name => stateNames.has(name)))
     const serverActions = new Set<string>()
     const checker = getChecker()
-    const stateSymbols = new Set<ts.Symbol>()
-    for (const binding of bindings.values()) {
-      const symbol = binding.isState && checker.getSymbolAtLocation(binding.name)
-      if (symbol) stateSymbols.add(symbol)
-    }
     const selected = new Set<Binding>()
     const stateRefs = new Set<string>()
     const autoImports = new Set<string>()
+
+    const eventBindings = new Set<Binding>()
+    function registerHandler(binding: Binding) {
+      if (binding.isState || eventBindings.has(binding)) return
+      eventBindings.add(binding)
+      if (binding.handler) {
+        serverActions.add(binding.name.text)
+        return
+      }
+
+      function registerReference(node: ts.Node) {
+        if (ts.isIdentifier(node)) {
+          const dependency = referencedBinding(node)
+          if (dependency) registerHandler(dependency)
+        } else if (ts.isShorthandPropertyAssignment(node)) {
+          registerReference(node.name)
+        } else if (ts.isPropertyAssignment(node)) {
+          registerReference(node.initializer)
+        } else if (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)) {
+          ts.forEachChild(node, registerReference)
+        }
+      }
+      if (binding.declaration?.initializer) registerReference(binding.declaration.initializer)
+    }
+    for (const name of eventReferences) {
+      const binding = bindings.get(name)
+      if (binding) registerHandler(binding)
+    }
 
     function select(binding: Binding) {
       if (selected.has(binding) || serverActions.has(binding.name.text)) return
@@ -112,9 +232,8 @@ export function analyzeComponentScript(source: string, lang?: string) {
         stateRefs.add(binding.name.text)
         return
       }
-      if (binding.handler && hasStateMutation(binding.handler, checker, stateSymbols)) {
-        serverActions.add(binding.name.text)
-        return
+      if (usesServerImport(binding, serverActions)) {
+        throw new Error(`The client template references server-only binding "${binding.name.text}". Call it from a named server action.`)
       }
 
       selected.add(binding)
@@ -134,12 +253,13 @@ export function analyzeComponentScript(source: string, lang?: string) {
     }
 
     function visit(node: ts.Node) {
+      if (ts.isTypeNode(node)) return
+      if (ts.isCallExpression(node) && isClientScriptCall(node)) throw new Error('Call js() from a server handler.')
       captureDraftState(node)
       if (ts.isIdentifier(node)) {
-        const binding = bindings.get(node.text)
-        const symbol = checker.getSymbolAtLocation(node)
-        if (binding && symbol && symbol === checker.getSymbolAtLocation(binding.name)) select(binding)
-        if (!binding && !symbol && vueAutoImports.has(node.text)) autoImports.add(node.text)
+        const binding = referencedBinding(node)
+        if (binding) select(binding)
+        else if (!checker.getSymbolAtLocation(node) && vueAutoImports.has(node.text)) autoImports.add(node.text)
       }
       ts.forEachChild(node, visit)
     }
@@ -155,8 +275,30 @@ export function analyzeComponentScript(source: string, lang?: string) {
       if (binding) select(binding)
     }
 
+    for (const { callback } of clientScripts) {
+      function validateScope(node: ts.Node) {
+        if (ts.isTypeNode(node)) return
+        if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
+          const symbol = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+            ? checker.getShorthandAssignmentValueSymbol(node.parent)
+            : checker.getSymbolAtLocation(node)
+          const declaration = symbol?.valueDeclaration
+          if (declaration && (declaration.pos < callback.pos || declaration.end > callback.end) && !referencedBinding(node)) {
+            throw new Error(`The js() callback captures "${node.text}" from the server. Pass it as an argument to js().`)
+          }
+        }
+        ts.forEachChild(node, validateScope)
+      }
+      validateScope(callback)
+      visit(callback)
+    }
+
     const imports = new Set<string>()
     const declarations: string[] = []
+
+    for (const [name, path] of autoComponents) {
+      if (references.has(name)) imports.add(`import ${name} from ${JSON.stringify(path)}`)
+    }
     for (const binding of bindings.values()) {
       if (!selected.has(binding)) continue
 
@@ -180,22 +322,24 @@ export function analyzeComponentScript(source: string, lang?: string) {
     const actions = [...serverActions].map(name => `const ${name} = (...args: unknown[]) => __dispatch(${JSON.stringify(name)}, args)`)
     const exposed = [...references].flatMap(name => {
       const binding = bindings.get(name)
-      if (!binding || binding.isState) return []
-
       const property = `[${JSON.stringify(name)}]`
       const getter = `get ${property}() { return ${name} }`
+      if (!binding) return autoComponents.has(name) ? [getter] : []
+      if (binding.isState) return []
       const mutable = binding.declaration && ((binding.declaration.parent as ts.VariableDeclarationList).flags & ts.NodeFlags.Let)
-      return mutable ? [getter, `set ${property}(value) { ${name} = value }`] : [getter]
+      return mutable && !serverActions.has(name) ? [getter, `set ${property}(value) { ${name} = value }`] : [getter]
     })
     const renderNames = renders.map((_render, index) => `__renderEvent${index}`)
     const listNames = lists.map((_render, index) => `__renderList${index}`)
+    const childNames = children.map((_render, index) => `__renderChild${index}`)
     const code = [
       ...imports,
       ...renders,
       ...lists,
+      ...children,
       'export default function createHandlers($state: Record<string, unknown>, __dispatch: (action: string, args: unknown[]) => unknown, __serverState: Record<string, unknown>) {',
       ...refs, ...actions, ...declarations,
-      `return { bindings: { ${exposed.join(', ')} }, renders: [${renderNames.join(', ')}], lists: [${listNames.join(', ')}] }`,
+      `return { bindings: { ${exposed.join(', ')} }, renders: [${renderNames.join(', ')}], lists: [${listNames.join(', ')}], children: [${childNames.join(', ')}], scripts: [${clientScripts.map(({ callback }) => callback.getText(file)).join(', ')}] }`,
       '}',
     ].join('\n')
     return { publicState, serverActions, directState: stateRefs, code: ts.transpileModule(code, {
@@ -205,30 +349,30 @@ export function analyzeComponentScript(source: string, lang?: string) {
   }
 
   function rewriteServerScript(publicState: Set<string>, replace: (start: number, end: number, replacement: string) => void) {
+    for (const [index, { call, callback }] of clientScripts.entries()) {
+      replace(call.expression.getStart(file), call.expression.end, '__serverActions.queueClientCall')
+      replace(callback.getStart(file), callback.end, String(index))
+    }
+
     for (const statement of file.statements) {
       if (ts.isVariableStatement(statement)) {
-        const list = statement.declarationList
-        const retained: string[] = []
-        let changed = false
-        for (const declaration of list.declarations) {
-          const name = ts.isIdentifier(declaration.name) ? declaration.name.text : undefined
-          if (name && declaration.initializer && publicState.has(name)) {
-            const original = source.slice(declaration.getStart(file), declaration.initializer.getStart(file))
-            retained.push(`${original}__serverActions.bind(${JSON.stringify(name)}, ${declaration.initializer.getText(file)})`)
-            changed = true
-          } else {
-            retained.push(declaration.getText(file))
-          }
+        for (const { name, initializer } of statement.declarationList.declarations) {
+          if (!initializer || !ts.isIdentifier(name) || !publicState.has(name.text)) continue
+          const start = initializer.getStart(file)
+          replace(start, start, `__serverActions.bind(${JSON.stringify(name.text)}, `)
+          replace(initializer.end, initializer.end, ')')
         }
-        if (!changed) continue
-
-        const replacement = retained.length ? `${variableKeyword(list)} ${retained.join(', ')}\n` : ''
-        replace(statement.getStart(file), statement.end, replacement)
       }
     }
   }
 
-  return { stateNames, serverValues, usesState, clientCode, rewriteServerScript }
+  function clientChildReference(name: string) {
+    return name === '$state' || bindings.has(name) &&
+      (Boolean(bindings.get(name)?.handler) || usesState(name) && canReplay(name))
+  }
+
+  return { stateNames, serverValues, componentImports, hasBinding: (name: string) => bindings.has(name) || serverValues.has(name),
+    usesState, clientChildReference, clientCode, rewriteServerScript }
 }
 
 function variableKeyword(list: ts.VariableDeclarationList) {

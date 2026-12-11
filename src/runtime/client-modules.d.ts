@@ -4,6 +4,13 @@ declare module '#server-action-clients' {
   type State = Record<string, unknown>
   type Dispatch = (action: string, args: unknown[]) => Promise<void>
   type EventRender = (context: State, cache: unknown[]) => VNode
-  const clientModules: Record<string, (state: State, dispatch: Dispatch, serverState: State) => { bindings: State, renders: EventRender[], lists: EventRender[] }>
+  type ChildRender = (context: State, cache: unknown[], props: undefined, setup: State) => VNode
+  const clientModules: Record<string, (state: State, dispatch: Dispatch, serverState: State) => {
+    bindings: State
+    renders: EventRender[]
+    lists: EventRender[]
+    children: ChildRender[]
+    scripts: Array<(...args: unknown[]) => unknown>
+  }>
   export default clientModules
 }

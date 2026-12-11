@@ -1,14 +1,18 @@
 import { readFile } from 'node:fs/promises'
+import { camelize, capitalize } from 'vue'
 import { MagicString, parse, type SFCTemplateBlock } from 'vue/compiler-sfc'
 import { analyzeComponentScript } from './component-script.ts'
-import { bindingNames, compileEventTemplate, compileListTemplate, modelStatePath } from './event-template.ts'
+import { bindingNames, compileChildTemplate, compileEventTemplate, compileListTemplate, modelStatePath } from './event-template.ts'
 
 type TemplateNodes = NonNullable<SFCTemplateBlock['ast']>['children']
 type TemplateNode = TemplateNodes[number]
-type ElementProp = Extract<TemplateNode, { tag: string }>['props'][number]
+type ElementNode = Extract<TemplateNode, { tag: string }>
+type ElementProp = ElementNode['props'][number]
 
 const modeledTags = new Set(['input', 'textarea', 'select'])
 const modelProps = new Set(['type', 'value', 'multiple', 'true-value', 'false-value'])
+const structuralDirectives = new Set(['if', 'else-if', 'else', 'for', 'once', 'memo'])
+const rootAttributes = ' :data-server-state="__serverActions.id" :data-server-component="__serverActions.name" :data-server-island="__serverActions.island" :data-client-state="__serverActions.clientState"'
 
 function templatePropName(prop: ElementProp) {
   if (prop.type === 6) return prop.name
@@ -40,7 +44,7 @@ function conditionalBranches(first: TemplateNode, nodes: TemplateNodes, index: n
   return branches
 }
 
-const manifestId = '\0nuxt-livewire:client-actions'
+export const manifestId = '\0nuxt-livewire:client-actions'
 const clientModulePrefix = 'virtual:nuxt-livewire/client/'
 const resolvedClientPrefix = `\0${clientModulePrefix}`
 
@@ -48,7 +52,12 @@ function clientModuleFile(id: string) {
   return Buffer.from(id.slice(resolvedClientPrefix.length), 'base64url').toString('utf8')
 }
 
-export function serverEventPlugin(components: Map<string, string>) {
+export function serverEventPlugin(
+  components: Map<string, string>,
+  getServerPages: () => Map<string, string>,
+  clientComponents: Map<string, string>,
+  isServerImport: (specifier: string, importer: string) => boolean,
+) {
   return {
     name: 'nuxt-livewire:server-events',
     enforce: 'pre' as const,
@@ -61,7 +70,7 @@ export function serverEventPlugin(components: Map<string, string>) {
     },
     async load(this: { addWatchFile(file: string): void }, id: string) {
       if (id === manifestId) {
-        const modules = [...components].map(([name, file], index) => ({ name, index, id: clientModulePrefix + Buffer.from(file).toString('base64url') }))
+        const modules = [...components, ...getServerPages()].map(([name, file], index) => ({ name, index, id: clientModulePrefix + Buffer.from(file).toString('base64url') }))
         const imports = modules.map(({ index, id }) => `import client${index} from ${JSON.stringify(id)}`)
         const entries = modules.map(({ name, index }) => `[${JSON.stringify(name)}]: client${index}`)
         return [...imports, `export default { ${entries.join(', ')} }`].join('\n')
@@ -69,34 +78,113 @@ export function serverEventPlugin(components: Map<string, string>) {
 
       if (!id.startsWith(resolvedClientPrefix)) return
       const file = clientModuleFile(id)
-      if (![...components.values()].includes(file)) return
+      if (![...components.values(), ...getServerPages().values()].includes(file)) return
       this.addWatchFile(file)
-      return processComponent(await readFile(file, 'utf8'), file)?.client ?? 'export default () => ({ bindings: {}, renders: [], lists: [] })'
+      return processComponent(await readFile(file, 'utf8'), file, clientComponents, isServerImport)?.client ??
+        'export default () => ({ bindings: {}, renders: [], lists: [], children: [], scripts: [] })'
     },
     transform(source: string, id: string) {
       if (!id.endsWith('.server.vue')) return
-      return processComponent(source, id)?.server
+      return processComponent(source, id, clientComponents, isServerImport)?.server
     },
   }
 }
 
-function processComponent(source: string, id: string) {
+function processComponent(
+  source: string,
+  id: string,
+  registeredComponents: Map<string, string>,
+  isServerImport: (specifier: string, importer: string) => boolean,
+) {
   const { descriptor, errors } = parse(source, { filename: id })
   const roots = descriptor.template?.ast?.children
   const script = descriptor.scriptSetup
-  if (errors.length || !roots || !script) return
+  if (errors.length || !roots) return
+  if (!script) {
+    const lang = descriptor.script?.lang
+    return processComponent(`${source}\n<script setup${lang ? ` lang="${lang}"` : ''}>\n/* nuxt-livewire */\n</script>\n`, id, registeredComponents, isServerImport)
+  }
 
   const lang = script.lang
   const output = new MagicString(source)
-  const analysis = analyzeComponentScript(script.content, lang)
+  const analysis = analyzeComponentScript(script.content, lang, specifier => isServerImport(specifier, id))
+  const autoComponents = new Map([...registeredComponents].filter(([name]) => !analysis.hasBinding(name)))
+  const components = new Map([...autoComponents, ...analysis.componentImports].filter(([, path]) => !path.endsWith('.server.vue')))
   const references = new Set<string>()
+  const eventReferences = new Set<string>()
   const helpers = new Set<string>()
   const renders: string[] = []
+  const children: string[] = []
+  const replacedRoots = new Set<ElementNode>()
   const listRegions: Array<{ start: number, end: number, scope: Set<string> }> = []
   const trackedModels: Array<{ start: number, end: number }> = []
   const fromTemplate = new Set<string>()
   const liveKeys = new Set<string>()
   const textBindings: Array<{ start: number, end: number, key: string, path: string }> = []
+
+  function addChild(node: ElementNode, path: string, scope: Set<string>) {
+    const index = children.length
+    const clientOnly = path.endsWith('.client.vue') || node.props.some(prop => prop.type === 6 && prop.name === 'client-only')
+    const structural = node.props.filter(prop => prop.type === 7 && structuralDirectives.has(prop.name))
+    const props = node.props.filter(prop => !structural.includes(prop) && !(prop.type === 6 && prop.name === 'client-only'))
+    const key = props.find(prop => templatePropName(prop) === 'key')
+
+    const fallback = clientOnly ? node.children.find((child): child is ElementNode => 'tag' in child && child.tag === 'template' &&
+      child.props.some(prop => prop.type === 7 && prop.name === 'slot' && prop.arg?.type === 4 && prop.arg.isStatic && prop.arg.content === 'fallback')) : undefined
+    const body = node.children.map(child => child === fallback ? '' : child.loc.source).join('')
+    const attributes = props.map(prop => ` ${prop.loc.source}`).join('')
+    const template = `<${node.tag}${attributes}>${body}</${node.tag}>`
+    const captured = new Map<string, string>()
+
+    function capture(expression: string) {
+      const existing = captured.get(expression)
+      if (existing) return existing
+      const name = `__livewireChildProp${captured.size}`
+      captured.set(expression, name)
+      return name
+    }
+
+    function isClientBinding(name: string) {
+      return !scope.has(name) && (components.has(name) || analysis.clientChildReference(name))
+    }
+
+    const clientAttributes = props.map(prop => {
+      if (prop.type !== 7 || prop.name !== 'bind' || prop.exp?.type !== 4) return ` ${prop.loc.source}`
+
+      const expression = prop.exp.content
+      const { references } = compileEventTemplate('div', [`:data-prop='${escapeAttribute(expression)}'`], 0, id, lang)
+      if (!references.size || [...references].some(isClientBinding)) return ` ${prop.loc.source}`
+
+      const name = capture(expression)
+      const directive = prop.loc.source.slice(0, prop.exp.loc.start.offset - prop.loc.start.offset)
+      const suffix = prop.loc.source.slice(prop.exp.loc.end.offset - prop.loc.start.offset)
+      return ` ${directive}${name}${suffix}`
+    }).join('')
+    const compiled = compileChildTemplate(`<${node.tag}${clientAttributes}>${body}</${node.tag}>`, index, id, lang,
+      components.keys(), (name, expression) => {
+        if (!isClientBinding(name) && !name.startsWith('__livewireChildProp')) return capture(expression)
+      })
+    children.push(compiled.render)
+    for (const helper of compiled.helpers) helpers.add(helper)
+    for (const name of compiled.magicState) fromTemplate.add(name)
+    for (const name of compiled.references) {
+      if (isClientBinding(name)) references.add(name)
+    }
+    for (const name of compiled.eventReferences) {
+      if (isClientBinding(name)) eventReferences.add(name)
+    }
+
+    const structuralAttributes = structural.map(prop => ` ${prop.loc.source}`).join('')
+    const scopeValues = [...captured].map(([expression, name]) => `${name}: (${expression})`).join(', ')
+    const scopeAttribute = scopeValues ? ` :data-server-child-scope='JSON.stringify({ ${escapeAttribute(scopeValues)} })'` : ''
+    const keyExpression = key?.type === 6 ? JSON.stringify(key.value?.content) : key?.exp?.type === 4 ? key.exp.content : undefined
+    const keyAttribute = keyExpression ? ` :key='${escapeAttribute(keyExpression)}' :data-server-child-key='${escapeAttribute(keyExpression)}'` : ''
+    const isRoot = roots!.includes(node)
+    if (isRoot) replacedRoots.add(node)
+    const serverBody = clientOnly ? (fallback?.children.map(child => child.loc.source).join('') ?? '') : template
+    output.overwrite(node.loc.start.offset, node.loc.end.offset,
+      `<div style="display: contents" data-server-child="${index}"${clientOnly ? ' data-server-child-only' : ''}${isRoot ? rootAttributes : ''}${structuralAttributes}${scopeAttribute}${keyAttribute}>${serverBody}</div>`)
+  }
 
   function isReactiveLoop(node: TemplateNode, scope: Set<string>) {
     if (!('tag' in node)) return false
@@ -144,6 +232,14 @@ function processComponent(source: string, id: string) {
         } else if (node.tagType === 0 && prop.name === 'bind' && prop.arg?.type === 4 && prop.arg.isStatic && prop.arg.content === 'key' && prop.exp?.type === 4) {
           const key = escapeAttribute(prop.exp.content)
           output.appendLeft(node.loc.start.offset + node.tag.length + 1, ` :data-server-event-key='${key}'`)
+        }
+      }
+
+      if (node.tagType === 1) {
+        const path = components.get(node.tag) ?? components.get(capitalize(camelize(node.tag)))
+        if (path) {
+          addChild(node, path, scope)
+          continue
         }
       }
 
@@ -204,7 +300,10 @@ function processComponent(source: string, id: string) {
           const captured: string[] = []
           for (const name of compiled.references) {
             if (scope.has(name) || analysis.serverValues.has(name)) captured.push(`[${JSON.stringify(name)}]: ${name}`)
-            else references.add(name)
+            else {
+              references.add(name)
+              if (compiled.eventReferences.has(name)) eventReferences.add(name)
+            }
           }
           const eventScope = captured.length ? ` :data-server-event-scope='JSON.stringify({ ${captured.join(', ')} })'` : ''
           output.appendLeft(attributeOffset, ` data-server-events="${index}"${eventScope}`)
@@ -216,7 +315,7 @@ function processComponent(source: string, id: string) {
   }
 
   visit(roots)
-  if (!renders.length && !fromTemplate.size && !listRegions.length) return
+  if (!renders.length && !fromTemplate.size && !listRegions.length && !children.length) return
 
   const listOutput = output.clone()
   for (const model of trackedModels) listOutput.remove(model.start, model.end)
@@ -236,7 +335,7 @@ function processComponent(source: string, id: string) {
     return compiled.render
   })
 
-  const client = analysis.clientCode(references, fromTemplate, renders, lists, helpers)
+  const client = analysis.clientCode(references, eventReferences, fromTemplate, renders, lists, children, helpers, autoComponents)
   for (const name of client.directState) liveKeys.add(name)
   for (const { start, end, key, path } of textBindings) {
     if (client.publicState.has(key)) {
@@ -245,12 +344,15 @@ function processComponent(source: string, id: string) {
   }
 
   for (const node of roots) {
-    if (!('tag' in node)) continue
-    output.appendLeft(node.loc.start.offset + node.tag.length + 1, ' :data-server-state="__serverActions.id" :data-server-component="__serverActions.name" :data-client-state="__serverActions.clientState"')
+    if (!('tag' in node) || replacedRoots.has(node)) continue
+    output.appendLeft(node.loc.start.offset + node.tag.length + 1, rootAttributes)
   }
 
   const scriptStart = script.loc.start.offset
-  analysis.rewriteServerScript(client.publicState, (start, end, replacement) => output.overwrite(scriptStart + start, scriptStart + end, replacement))
+  analysis.rewriteServerScript(client.publicState, (start, end, replacement) => {
+    if (start === end) output.appendLeft(scriptStart + start, replacement)
+    else output.overwrite(scriptStart + start, scriptStart + end, replacement)
+  })
   const bindings = [...client.serverActions].map(name => `[${JSON.stringify(name)}]: ${name}`).join(', ')
   const publicState = [...client.publicState].map(name => `[${JSON.stringify(name)}]: ${name}`).join(', ')
   output.appendLeft(scriptStart, `\nimport { useServerActions as __useServerActions } from '#server-action-runtime'\nconst __serverActions = __useServerActions()\nconst $state = __serverActions.draft\n`)
