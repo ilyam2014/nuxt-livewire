@@ -1,0 +1,319 @@
+import { defineNuxtPlugin, useRuntimeConfig } from 'nuxt/app'
+import { isRef, patchProp, reactive, shallowRef, toDisplayString, unref, watchEffect } from 'vue'
+import clientModules from '#server-action-clients'
+import { snapshotEventArguments } from './event-arguments.client.js'
+import { updateFormModel } from './form-model.client.js'
+import { collectLiveChanges, preserveLocalEdits, snapshotValue, type ModelPath } from './live-model.client.js'
+import { findListEnd, listSelector, patchServerDom } from './server-dom.client.js'
+import { mountServerList } from './server-list.client.js'
+import { trackServerWrites } from './server-state.client.js'
+import type { DraftChange } from './server/snapshots.js'
+
+const rootSelector = '[data-server-state]'
+const eventSelector = '[data-server-events]'
+const defaultLiveDelay = 150
+type State = Record<string, unknown>
+type Client = ReturnType<(typeof clientModules)[string]>
+type PendingLiveUpdate = { key: string, path: ModelPath, timer: number }
+
+function snapshotState(state: State) {
+  return new Map(Object.entries(state).map(([key, value]) => [key, JSON.stringify(value)]))
+}
+
+function renderStateText(root: HTMLElement, state: State) {
+  for (const element of root.querySelectorAll<HTMLElement>('[data-client-text]')) {
+    if (element.closest(rootSelector) !== root) continue
+
+    let value: unknown = state
+    for (const key of element.dataset.clientText!.split('.')) {
+      value = value !== null && typeof value === 'object' && Object.hasOwn(value, key) ? (value as State)[key] : undefined
+    }
+    const text = toDisplayString(value)
+    if (element.textContent !== text) element.textContent = text
+  }
+}
+
+function createInstance(root: HTMLElement, id: string, onWrite: (path: ModelPath) => void) {
+  const initialState = JSON.parse(root.dataset.clientState ?? '{}') as State
+  const baseline = snapshotState(initialState)
+  const state = reactive(Object.assign(Object.create(null) as State, initialState))
+  const serverState = trackServerWrites(state, onWrite)
+  const element = shallowRef(new WeakRef(root))
+
+  watchEffect(() => {
+    const target = element.value.deref()
+    if (target?.isConnected) renderStateText(target, state)
+  })
+
+  return {
+    id, state, serverState, baseline, element, client: undefined as Client | undefined, pending: Promise.resolve(),
+    liveUpdates: new Map<string, PendingLiveUpdate>(),
+  }
+}
+
+type Instance = ReturnType<typeof createInstance>
+
+function clearLiveUpdates(instance: Instance) {
+  for (const update of instance.liveUpdates.values()) window.clearTimeout(update.timer)
+  instance.liveUpdates.clear()
+}
+
+function eventContext(scope: State, state: State, serverState: State, bindings: State) {
+  return new Proxy<State>(Object.create(null), {
+    get(_target, key) {
+      if (typeof key !== 'string') return
+      if (key === '$state') return state
+      if (Object.hasOwn(scope, key)) return scope[key]
+      if (Object.hasOwn(state, key)) return serverState[key]
+      if (Object.hasOwn(bindings, key)) return unref(bindings[key])
+    },
+    set(_target, key, value: unknown) {
+      if (typeof key !== 'string') return false
+      if (Object.hasOwn(scope, key)) return Reflect.set(scope, key, value)
+      if (Object.hasOwn(state, key)) return Reflect.set(serverState, key, value)
+      if (!Object.hasOwn(bindings, key)) return false
+
+      const binding = bindings[key]
+      if (isRef(binding)) {
+        binding.value = value
+        return true
+      }
+      return Reflect.set(bindings, key, value)
+    },
+  })
+}
+
+export default defineNuxtPlugin((app) => {
+  const endpoint = `${useRuntimeConfig().app.baseURL.replace(/\/$/, '')}/api/_server-action`
+  const instances = new WeakMap<HTMLElement, Instance>()
+  const instancesById = new Map<string, Instance>()
+  type BindingData = { index: string, scope: string }
+  const listeners = new WeakMap<Element, { instance: Instance, update(data: BindingData, refresh: boolean): void, stop(): void }>()
+  const lists = new WeakMap<HTMLElement, { instance: Instance, data: BindingData, view: ReturnType<typeof mountServerList> }>()
+
+  function getInstance(root: HTMLElement, id: string) {
+    const mounted = instances.get(root)
+    if (mounted?.id === id) return mounted
+
+    for (const [otherId, instance] of instancesById) {
+      if (otherId !== id && !instance.element.value.deref()?.isConnected) {
+        clearLiveUpdates(instance)
+        instancesById.delete(otherId)
+      }
+    }
+
+    const previous = instancesById.get(id)
+    const instance: Instance = previous && !previous.element.value.deref()?.isConnected
+      ? previous
+      : createInstance(root, id, path => scheduleLive(instance, path, 0))
+    instance.element.value = new WeakRef(root)
+    instances.set(root, instance)
+    instancesById.set(id, instance)
+
+    const name = root.dataset.serverComponent
+    const createClient = name && Object.hasOwn(clientModules, name) ? clientModules[name] : undefined
+    if (!instance.client && createClient) {
+      app.runWithContext(() => {
+        instance.client = createClient(instance.state, (action, args) => dispatch(instance, action, args), instance.serverState)
+      })
+    }
+    return instance
+  }
+
+  function scheduleLive(current: Instance, path: ModelPath, delay = defaultLiveDelay) {
+    const key = JSON.stringify(path.map(String))
+    window.clearTimeout(current.liveUpdates.get(key)?.timer)
+    const update: PendingLiveUpdate = {
+      key,
+      path,
+      timer: window.setTimeout(() => dispatch(current, null, [], update), delay),
+    }
+    current.liveUpdates.set(key, update)
+  }
+
+  function dispatch(current: Instance, action: string | null, args: unknown[], update?: PendingLiveUpdate) {
+    if (action !== null) clearLiveUpdates(current)
+    const eventArgs = snapshotEventArguments(args)
+    current.pending = current.pending.then(async () => {
+      if (update) {
+        if (current.liveUpdates.get(update.key) !== update) return
+        current.liveUpdates.delete(update.key)
+      }
+      if (!current.element.value.deref()?.isConnected) return
+
+      const keys = [...current.baseline.keys()]
+      const changes = update
+        ? collectLiveChanges(current.state, current.baseline, [update.path])
+        : Object.fromEntries(keys
+            .filter(key => JSON.stringify(current.state[key]) !== current.baseline.get(key))
+            .map(key => [key, current.state[key]]))
+      if (action === null && Object.keys(changes).length === 0) return
+
+      const submitted = new Map([...current.baseline, ...snapshotState(changes)])
+
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: current.id, action, changes, args: eventArgs }),
+      })
+      if (!response.ok) throw new Error(`Server action failed with HTTP ${response.status}`)
+
+      const { html, clientState, draftChanges } = await response.json() as { html: string, clientState: State, draftChanges?: DraftChange[] }
+      const root = current.element.value.deref()
+      if (!root?.isConnected) return
+
+      const template = document.createElement('template')
+      template.innerHTML = html
+      const next = template.content.querySelector<HTMLElement>(rootSelector)
+      if (!next || next.tagName !== root.tagName || next.dataset.serverState !== current.id) {
+        throw new Error('Server action rendered an incompatible root element')
+      }
+
+      const baseline = snapshotState(clientState)
+      const drafts = new Map(draftChanges?.map(change => [change.key, change]))
+      for (const key of new Set([...keys, ...baseline.keys()])) {
+        const draft = drafts.get(key)
+        const value = draft ? preserveLocalEdits(clientState[key], snapshotValue(draft.before), snapshotValue(draft.after)) : clientState[key]
+        if (JSON.stringify(current.state[key]) !== submitted.get(key)) {
+          current.state[key] = preserveLocalEdits(value, snapshotValue(submitted.get(key)), current.state[key])
+        } else if (baseline.has(key) || draft) {
+          current.state[key] = value
+        } else {
+          delete current.state[key]
+        }
+      }
+      current.baseline = baseline
+
+      patchServerDom(root, next)
+      renderStateText(root, current.state)
+      scanBindings(root, true)
+    }).catch((error: unknown) => {
+      console.error(error)
+    })
+    return current.pending
+  }
+
+  function bindEvents(element: Element, refresh = false) {
+    const registration = listeners.get(element)
+    const root = element.closest<HTMLElement>(rootSelector)
+    const id = root?.dataset.serverState
+    const index = element.getAttribute('data-server-events')
+    if (!root || !id || index === null) {
+      registration?.stop()
+      return
+    }
+
+    const instance = getInstance(root, id)
+    const client = instance.client
+    if (!client) return
+
+    const data = { index, scope: element.getAttribute('data-server-event-scope') ?? '{}' }
+    if (registration?.instance === instance) {
+      registration.update(data, refresh)
+      return
+    }
+    registration?.stop()
+
+    const binding = shallowRef(data)
+    let active: State = {}
+    let model: ReturnType<typeof updateFormModel>
+    const stopEffect = watchEffect(() => {
+      const render = client.renders[Number(binding.value.index)]
+      const scope = JSON.parse(binding.value.scope) as State
+      const vnode = render?.(eventContext(scope, instance.state, instance.serverState, client.bindings), [])
+      model = updateFormModel(element, vnode, model, (path, delay) => scheduleLive(instance, path, delay))
+      const next = Object.fromEntries(Object.entries(vnode?.props ?? {}).filter(([name, value]) => name !== 'onUpdate:modelValue' && /^on[^a-z]/.test(name) && value != null))
+      for (const name of new Set([...Object.keys(active), ...Object.keys(next)])) {
+        if (active[name] !== next[name]) patchProp(element, name, active[name], next[name])
+      }
+      active = next
+    })
+
+    listeners.set(element, {
+      instance,
+      update(next, refresh) {
+        if (refresh || next.index !== binding.value.index || next.scope !== binding.value.scope) binding.value = next
+      },
+      stop() {
+        stopEffect()
+        model = updateFormModel(element, undefined, model)
+        for (const name of Object.keys(active)) patchProp(element, name, active[name], null)
+        listeners.delete(element)
+      },
+    })
+  }
+
+  function unmountList(start: HTMLElement) {
+    lists.get(start)?.view.stop()
+    lists.delete(start)
+  }
+
+  function bindList(start: HTMLElement) {
+    const root = start.closest<HTMLElement>(rootSelector)
+    const id = root?.dataset.serverState
+    const index = start.getAttribute('data-server-loop')
+    const end = findListEnd(start)
+    if (!root || !id || index === null || !end) {
+      unmountList(start)
+      return
+    }
+
+    const instance = getInstance(root, id)
+    const client = instance.client
+    const render = client?.lists?.[Number(index)]
+    if (!client || !render) return
+
+    const data = { index, scope: start.getAttribute('data-server-loop-scope') ?? '{}' }
+    const mounted = lists.get(start)
+    if (mounted?.instance === instance && mounted.data.index === data.index && mounted.data.scope === data.scope) return
+
+    const scope = JSON.parse(data.scope) as State
+    const context = eventContext(scope, instance.state, instance.serverState, client.bindings)
+    const cache: unknown[] = []
+    const view = () => render(context, cache)
+    if (mounted?.instance === instance && mounted.data.index === data.index) {
+      mounted.data = data
+      mounted.view.update(view)
+    } else {
+      unmountList(start)
+      lists.set(start, { instance, data, view: mountServerList(start, end, view, app.vueApp._context) })
+    }
+  }
+
+  function scanBindings(parent: Document | Element, refresh = false) {
+    if (parent instanceof HTMLElement && parent.matches(listSelector)) bindList(parent)
+    for (const list of parent.querySelectorAll<HTMLElement>(listSelector)) bindList(list)
+
+    if (parent instanceof Element && parent.matches(eventSelector)) bindEvents(parent, refresh)
+    for (const element of parent.querySelectorAll(eventSelector)) bindEvents(element, refresh)
+  }
+
+  app.hook('app:mounted', () => {
+    scanBindings(document)
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.type === 'attributes' && record.target instanceof Element) {
+          if (record.attributeName?.startsWith('data-server-loop') && record.target instanceof HTMLElement) bindList(record.target)
+          else bindEvents(record.target)
+          continue
+        }
+        for (const node of record.removedNodes) {
+          if (!(node instanceof Element) || node.isConnected) continue
+          listeners.get(node)?.stop()
+          for (const child of node.querySelectorAll(eventSelector)) listeners.get(child)?.stop()
+          if (node instanceof HTMLElement && lists.has(node)) unmountList(node)
+          for (const list of node.querySelectorAll<HTMLElement>(listSelector)) unmountList(list)
+        }
+        for (const node of record.addedNodes) {
+          if (node instanceof Element && node.isConnected) scanBindings(node)
+        }
+      }
+    })
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-server-events', 'data-server-event-scope', 'data-server-loop', 'data-server-loop-scope'],
+    })
+  })
+})

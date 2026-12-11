@@ -1,0 +1,81 @@
+import { createError, useNuxtApp, useRequestEvent } from 'nuxt/app'
+import { getCurrentInstance } from 'vue'
+import { stateScopes } from '../state-scope.js'
+import { actionRenderKey, storeInstance, type ActionRender, type DraftChange } from './snapshots.js'
+
+type ClientState = Record<string, { value: unknown }>
+
+export function useServerActions() {
+  const app = useNuxtApp()
+  const event = useRequestEvent(app)
+  const instance = getCurrentInstance()
+  const island = app.ssrContext?.islandContext
+  const draft = Object.create(null) as Record<string, unknown>
+  if (!event || !instance || !island || !event.url.pathname.startsWith('/__nuxt_island/')) {
+    return { id: undefined, name: undefined, clientState: undefined, draft, bind: <T>(_name: string, value: T) => value, async finish() {} }
+  }
+
+  const route = event.url.pathname + event.url.search
+  const request = event.context[actionRenderKey] as ActionRender | undefined
+  const resume = request?.route === route ? request : undefined
+  const id = resume?.id ?? crypto.randomUUID()
+  const initial = resume ? JSON.parse(resume.previous.values) as unknown[] : []
+  const scope = { initial, readers: [] as Array<() => unknown> }
+  stateScopes.set(instance, scope)
+  const applied = new Set<string>()
+
+  const component = {
+    id,
+    name: island.name,
+    draft,
+    clientState: undefined as string | undefined,
+    bind<T extends { value: unknown }>(name: string, value: T): T {
+      if (resume && Object.hasOwn(resume.changes, name)) {
+        value.value = resume.changes[name]
+        applied.add(name)
+      }
+      return value
+    },
+    async finish(handlers: Record<string, (...args: unknown[]) => unknown>, clientState: ClientState, liveKeys: string[] = []) {
+      const clientKeys = Object.keys(clientState)
+      const readClientState = () => JSON.stringify(Object.fromEntries(Object.entries(clientState).map(([key, field]) => [key, field.value])))
+      let draftChanges: DraftChange[] = []
+      if (resume) {
+        const action = resume.action
+        const handler = action !== null && Object.hasOwn(handlers, action) ? handlers[action] : undefined
+        if (action !== null && !handler) throw createError({ status: 404 })
+        for (const [key, value] of Object.entries(resume.changes)) {
+          const field = Object.hasOwn(clientState, key) ? clientState[key] : undefined
+          if (!field || (action === null && !liveKeys.includes(key))) throw createError({ status: 400 })
+          if (!applied.has(key)) field.value = value
+        }
+        if (handler) {
+          Object.assign(draft, JSON.parse(readClientState()))
+          const before = new Map(clientKeys.map(key => [key, JSON.stringify(draft[key])]))
+          await app.runWithContext(() => handler(...resume.args))
+          draftChanges = clientKeys.map(key => ({ key, before: before.get(key), after: JSON.stringify(draft[key]) }))
+            .filter(change => change.before !== change.after)
+        }
+      }
+
+      const renderedClientState = readClientState()
+      for (const key of Object.keys(draft)) delete draft[key]
+      Object.assign(draft, JSON.parse(renderedClientState))
+      component.clientState = renderedClientState
+      const snapshot = {
+        values: JSON.stringify(scope.readers.map(read => read())),
+        actions: Object.keys(handlers),
+        clientKeys,
+        liveKeys,
+      }
+
+      event.res.headers.set('cache-control', 'no-store')
+      if (resume) {
+        resume.next = { snapshot, clientState: renderedClientState, draftChanges }
+      } else if (snapshot.actions.length || snapshot.liveKeys.length) {
+        storeInstance(id, { route, snapshot, updatedAt: Date.now(), pending: false })
+      }
+    },
+  }
+  return component
+}

@@ -1,0 +1,26 @@
+{
+  "name": "nuxt-livewire",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^22.22.0 || ^24.15.0 || >=26.0.0"
+  },
+  "scripts": {
+    "dev": "nuxt dev playground --host 127.0.0.1",
+    "dev:prepare": "nuxt prepare playground",
+    "dev:build": "nuxt build playground",
+    "typecheck": "tsc --noEmit && nuxt typecheck playground"
+  },
+  "dependencies": {
+    "@nuxt/kit": "npm:@nuxt/kit-nightly@5.0.0-2612101902-c8b9067"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "nitro": "3.0.261103-rc",
+    "nuxt": "npm:nuxt-nightly@5.0.0-2612101902-c8b9067",
+    "typescript": "^6.0.3",
+    "vue": "^3.5.47",
+    "vue-tsc": "^3.4.1"
+  }
+}
