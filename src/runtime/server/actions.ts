@@ -1,6 +1,8 @@
 import { createError, useNuxtApp, useRequestEvent } from 'nuxt/app'
 import { getCurrentInstance } from 'vue'
 import { idleRequest, type ValidationErrors } from '../action-state.js'
+import { queryBindings } from '../composables/url-state.js'
+import { matchesQueryType, type QueryBinding } from '../query-state.js'
 import { stateScopes } from '../state-scope.js'
 import { actionRenderKey, storeInstance, type ActionRender, type ClientCall, type DraftChange } from './snapshots.js'
 import { FormValidationError, validate } from './validation.js'
@@ -20,9 +22,10 @@ export function useServerActions() {
   }
   if (!event || !instance || !island || !event.url.pathname.startsWith('/__nuxt_island/')) {
     return {
-      id: undefined, name: undefined, island: undefined, clientState: undefined, validationErrors: undefined,
+      id: undefined, name: undefined, island: undefined, clientState: undefined, validationErrors: undefined, queryState: undefined,
       draft, errors, request: idleRequest, validate, queueClientCall,
       bind: <T>(_name: string, value: T) => value,
+      bindUpload: <T>(_name: string, value: T) => value,
       async finish() {},
     }
   }
@@ -33,9 +36,15 @@ export function useServerActions() {
   Object.assign(errors, resume?.previous.errors)
   const id = resume?.id ?? crypto.randomUUID()
   const initial = resume ? JSON.parse(resume.previous.values) as unknown[] : []
-  const scope = { initial, readers: [] as Array<() => unknown> }
+  const scope = {
+    initial,
+    readers: [] as Array<() => unknown>,
+    query: new URL(island.url ?? '/', 'http://localhost').searchParams,
+  }
   stateScopes.set(instance, scope)
   const applied = new Set<string>()
+  const uploadKeys = new Set<string>()
+  const query = Object.create(null) as Record<string, QueryBinding>
 
   const component = {
     id,
@@ -48,13 +57,25 @@ export function useServerActions() {
     get validationErrors() {
       if (Object.keys(errors).length) return JSON.stringify(errors)
     },
+    get queryState() {
+      if (Object.keys(query).length) return JSON.stringify(query)
+    },
     queueClientCall,
     clientState: undefined as string | undefined,
     bind<T extends { value: unknown }>(name: string, value: T): T {
+      const binding = queryBindings.get(value)
+      if (binding) query[name] = binding
       if (resume && Object.hasOwn(resume.changes, name)) {
-        value.value = resume.changes[name]
+        const change = resume.changes[name]
+        if (binding && !matchesQueryType(binding.initial, change)) throw createError({ status: 400 })
+        value.value = change
         applied.add(name)
       }
+      return value
+    },
+    bindUpload<T extends { value: File[] }>(name: string, value: T): T {
+      uploadKeys.add(name)
+      value.value = resume?.files?.get(name) ?? []
       return value
     },
     async finish(handlers: Record<string, (...args: unknown[]) => unknown>, clientState: ClientState, liveKeys: string[] = []) {
@@ -102,6 +123,7 @@ export function useServerActions() {
         actions: Object.keys(handlers),
         clientKeys,
         liveKeys,
+        uploadKeys: [...uploadKeys],
         errors,
       }
 

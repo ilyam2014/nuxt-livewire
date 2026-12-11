@@ -26,6 +26,8 @@ export default defineConfig({
           { text: 'Состояние', link: '/state' },
           { text: 'Экшны и события', link: '/actions' },
           { text: 'Формы', link: '/forms' },
+          { text: 'Загрузка файлов', link: '/uploads' },
+          { text: 'Пагинация', link: '/pagination' },
           { text: 'Вложенные компоненты', link: '/nesting' },
         ],
       },

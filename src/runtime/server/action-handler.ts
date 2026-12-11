@@ -1,14 +1,11 @@
 import { serverFetch } from 'nitro'
-import { createError, defineHandler, readBody, useRuntimeConfig } from 'nuxt/server'
+import { createError, defineHandler, useRuntimeConfig } from 'nuxt/server'
+import { readActionBody } from './request-body.js'
 import { actionRenderKey, instances, isExpired, storeInstance, type ActionRender } from './snapshots.js'
 
 export default defineHandler(async (event) => {
   event.res.headers.set('cache-control', 'no-store')
-  if (!event.req.headers.get('content-type')?.startsWith('application/json')) {
-    throw createError({ status: 415 })
-  }
-
-  const body = await readBody<{ id?: unknown, action?: unknown, changes?: unknown, args?: unknown } | null>(event)
+  const { body, files } = await readActionBody(event)
   const id = body?.id
   const action = body?.action
   if (typeof id !== 'string' || (action !== null && typeof action !== 'string')) throw createError({ status: 400 })
@@ -26,9 +23,12 @@ export default defineHandler(async (event) => {
     throw createError({ status: 400 })
   }
   if (!Array.isArray(args)) throw createError({ status: 400 })
+  if (files.size && (action === null || [...files.keys()].some(key => !instance.snapshot.uploadKeys?.includes(key)))) {
+    throw createError({ status: 400 })
+  }
 
   const render: ActionRender = {
-    id, action, route: instance.route, previous: instance.snapshot, changes: changes as Record<string, unknown>, args,
+    id, action, route: instance.route, previous: instance.snapshot, changes: changes as Record<string, unknown>, args, files,
   }
   const headers = new Headers()
   for (const name of ['cookie', 'authorization']) {

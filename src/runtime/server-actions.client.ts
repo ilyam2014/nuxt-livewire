@@ -1,13 +1,15 @@
 import { defineNuxtPlugin, useRuntimeConfig } from 'nuxt/app'
-import { computed, createStaticVNode, defineComponent, h, hydrate, isRef, patchProp, reactive, render as renderVue, shallowReadonly, shallowRef, Suspense, toDisplayString, unref, watchEffect } from 'vue'
+import { computed, createStaticVNode, defineComponent, h, hydrate, isRef, patchProp, reactive, render as renderVue, shallowReactive, shallowReadonly, shallowRef, Suspense, toDisplayString, unref, watchEffect } from 'vue'
 import clientModules from '#server-action-clients'
 import { idleRequest, type ValidationErrors } from './action-state.js'
 import { snapshotEventArguments } from './event-arguments.client.js'
 import { updateFormModel } from './form-model.client.js'
 import { collectLiveChanges, preserveLocalEdits, snapshotValue, type ModelPath } from './live-model.client.js'
+import { updateQueryParameters, type QueryBinding } from './query-state.js'
 import { childSelector, findListEnd, listSelector, manageChild, patchServerDom } from './server-dom.client.js'
 import { mountServerList } from './server-list.client.js'
 import { trackServerWrites } from './server-state.client.js'
+import { bindUpload, encodeAction } from './upload.client.js'
 import type { ClientCall, DraftChange } from './server/snapshots.js'
 
 const rootSelector = '[data-server-state]'
@@ -41,11 +43,12 @@ function createInstance(root: HTMLElement, id: string, onWrite: (path: ModelPath
   const serverState = trackServerWrites(state, onWrite)
   const element = shallowRef(new WeakRef(root))
   const errors = shallowRef(JSON.parse(root.dataset.serverErrors ?? '{}') as ValidationErrors)
+  const files = shallowReactive(new Map<string, File[]>())
   const request = reactive({
     pending: idleRequest.pending,
     action: idleRequest.action,
     error: idleRequest.error,
-    dirty: computed(() => [...baseline.value].some(([key, value]) => JSON.stringify(state[key]) !== value)),
+    dirty: computed(() => files.size > 0 || [...baseline.value].some(([key, value]) => JSON.stringify(state[key]) !== value)),
   })
 
   watchEffect(() => {
@@ -55,7 +58,8 @@ function createInstance(root: HTMLElement, id: string, onWrite: (path: ModelPath
 
   return {
     id, state, serverState, baseline, element, client: undefined as Client | undefined, pending: Promise.resolve(),
-    request, requestView: shallowReadonly(request), errors,
+    request, requestView: shallowReadonly(request), errors, files,
+    query: JSON.parse(root.dataset.serverQuery ?? '{}') as Record<string, QueryBinding>,
     liveUpdates: new Map<string, PendingLiveUpdate>(),
   }
 }
@@ -100,7 +104,7 @@ export default defineNuxtPlugin((app) => {
   const instances = new WeakMap<HTMLElement, Instance>()
   const instancesById = new Map<string, Instance>()
   type BindingData = { index: string, scope: string }
-  const listeners = new WeakMap<Element, { instance: Instance, update(data: BindingData, refresh: boolean): void, stop(): void }>()
+  const listeners = new WeakMap<Element, { instance: Instance, upload: string | null, update(data: BindingData, refresh: boolean): void, stop(): void }>()
   const lists = new WeakMap<HTMLElement, { instance: Instance, data: BindingData, view: ReturnType<typeof mountServerList> }>()
   const children = new WeakMap<HTMLElement, { instance: Instance, index: string, scope: string, update(scope: string): void, stop(): void }>()
 
@@ -111,6 +115,7 @@ export default defineNuxtPlugin((app) => {
     for (const [otherId, instance] of instancesById) {
       if (otherId !== id && !instance.element.value.deref()?.isConnected) {
         clearLiveUpdates(instance)
+        instance.files.clear()
         instancesById.delete(otherId)
       }
     }
@@ -164,15 +169,19 @@ export default defineNuxtPlugin((app) => {
       if (action === null && Object.keys(changes).length === 0) return
 
       const submitted = new Map([...previous, ...snapshotState(changes)])
+      const submittedFiles = action === null ? undefined : new Map(current.files)
       current.request.pending = true
       current.request.action = action
       current.request.error = null
 
       const response = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ id: current.id, action, changes, args: eventArgs }),
+        ...encodeAction({ id: current.id, action, changes, args: eventArgs }, submittedFiles),
       })
+      if (response.status === 413 && submittedFiles?.size) {
+        current.request.error = 'Select up to 10 files with a combined size of at most 10 MiB.'
+        return
+      }
       if (!response.ok && response.status !== 422) throw new Error(`Server action failed with HTTP ${response.status}`)
 
       const { html, clientState, errors = {}, draftChanges, clientCalls = [] } = await response.json() as {
@@ -203,6 +212,18 @@ export default defineNuxtPlugin((app) => {
       }
       current.baseline.value = baseline
       current.errors.value = errors
+      if (response.ok) {
+        for (const [key, group] of submittedFiles ?? []) {
+          if (current.files.get(key) === group) current.files.delete(key)
+        }
+      }
+
+      if (Object.keys(current.query).length) {
+        const url = new URL(window.location.href)
+        const previousQuery = url.searchParams.toString()
+        updateQueryParameters(url.searchParams, current.query, previous, clientState)
+        if (previousQuery !== url.searchParams.toString()) history.replaceState(history.state, '', url)
+      }
 
       patchServerDom(root, next)
       renderStateText(root, current.state)
@@ -241,13 +262,17 @@ export default defineNuxtPlugin((app) => {
     if (!client) return
 
     const data = { index, scope: element.getAttribute('data-server-event-scope') ?? '{}' }
-    if (registration?.instance === instance) {
+    const upload = element.getAttribute('data-server-upload')
+    if (registration?.instance === instance && registration.upload === upload) {
       registration.update(data, refresh)
       return
     }
     registration?.stop()
 
     const binding = shallowRef(data)
+    const stopUpload = upload && element instanceof HTMLInputElement
+      ? bindUpload(element, upload, instance.files)
+      : undefined
     let active: State = {}
     let model: ReturnType<typeof updateFormModel>
     const stopEffect = watchEffect(() => {
@@ -267,11 +292,13 @@ export default defineNuxtPlugin((app) => {
 
     listeners.set(element, {
       instance,
+      upload,
       update(next, refresh) {
         if (refresh || next.index !== binding.value.index || next.scope !== binding.value.scope) binding.value = next
       },
       stop() {
         stopEffect()
+        stopUpload?.()
         model = updateFormModel(element, undefined, model)
         for (const name of Object.keys(active)) patchProp(element, name, active[name], null)
         listeners.delete(element)
@@ -407,7 +434,7 @@ export default defineNuxtPlugin((app) => {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['data-server-events', 'data-server-event-scope', 'data-server-loop', 'data-server-loop-scope', 'data-server-child', 'data-server-child-scope'],
+      attributeFilter: ['data-server-events', 'data-server-event-scope', 'data-server-upload', 'data-server-loop', 'data-server-loop-scope', 'data-server-child', 'data-server-child-scope'],
     })
   })
 })

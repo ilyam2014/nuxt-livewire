@@ -12,7 +12,7 @@ type ElementProp = ElementNode['props'][number]
 const modeledTags = new Set(['input', 'textarea', 'select'])
 const modelProps = new Set(['type', 'value', 'multiple', 'true-value', 'false-value'])
 const structuralDirectives = new Set(['if', 'else-if', 'else', 'for', 'once', 'memo'])
-const rootAttributes = ' :data-server-state="__serverActions.id" :data-server-component="__serverActions.name" :data-server-island="__serverActions.island" :data-client-state="__serverActions.clientState" :data-server-errors="__serverActions.validationErrors"'
+const rootAttributes = ' :data-server-state="__serverActions.id" :data-server-component="__serverActions.name" :data-server-island="__serverActions.island" :data-client-state="__serverActions.clientState" :data-server-errors="__serverActions.validationErrors" :data-server-query="__serverActions.queryState"'
 
 function usesRequestContext(expression: string) {
   return /\$(?:request|errors)\b/.test(expression)
@@ -124,6 +124,7 @@ function processComponent(
   const trackedModels: Array<{ start: number, end: number }> = []
   const fromTemplate = new Set<string>()
   const liveKeys = new Set<string>()
+  const uploads = new Set<string>()
   const textBindings: Array<{ start: number, end: number, key: string, path: string }> = []
 
   function addChild(node: ElementNode, path: string, scope: Set<string>) {
@@ -197,6 +198,7 @@ function processComponent(
     if (source?.type !== 4) return false
 
     const compiled = compileEventTemplate('div', [`:data-source='${escapeAttribute(source.content)}'`], 0, id, lang)
+    if ([...compiled.references].some(name => !scope.has(name) && analysis.isServerOnly(name))) return false
     return [...compiled.magicState].some(name => analysis.stateNames.has(name)) ||
       [...compiled.references].some(name => !scope.has(name) && (name === '$request' || name === '$errors' || analysis.usesState(name)))
   }
@@ -277,7 +279,20 @@ function processComponent(
         if (model?.type === 7 && !model.arg && model.exp?.type === 4) {
           const expression = model.exp.content
           const path = modelStatePath(expression)
-          if (path && analysis.stateNames.has(path.name) && !scope.has(path.name)) {
+          const type = node.props.find(prop => templatePropName(prop) === 'type')
+          if (path && analysis.uploadNames.has(path.name) && !scope.has(path.name)) {
+            if (node.tag !== 'input' || type?.type !== 6 || type.value?.content !== 'file' ||
+              path.name !== expression.trim() || model.modifiers.length) {
+              throw new Error(`${id}: upload() requires v-model on an input with type="file", without modifiers`)
+            }
+            uploads.add(path.name)
+            const attribute = `data-server-upload="${path.name}"`
+            output.remove(model.loc.start.offset, model.loc.end.offset)
+            output.appendLeft(attributeOffset, ` ${attribute}`)
+            modelBindings.push(attribute)
+          } else if (node.tag === 'input' && type?.type === 6 && type.value?.content === 'file') {
+            throw new Error(`${id}: use upload() with v-model on file inputs`)
+          } else if (path && analysis.stateNames.has(path.name) && !scope.has(path.name)) {
             fromTemplate.add(path.name)
             trackedModels.push({ start: model.loc.start.offset, end: model.loc.end.offset })
             selectModel = node.tag === 'select'
@@ -343,7 +358,7 @@ function processComponent(
   }
 
   visit(roots)
-  if (!renders.length && !fromTemplate.size && !listRegions.length && !children.length) return
+  if (!renders.length && !fromTemplate.size && !listRegions.length && !children.length && !analysis.queryNames.size) return
 
   const listOutput = output.clone()
   for (const model of trackedModels) listOutput.remove(model.start, model.end)
@@ -377,7 +392,7 @@ function processComponent(
   }
 
   const scriptStart = script.loc.start.offset
-  analysis.rewriteServerScript(client.publicState, (start, end, replacement) => {
+  analysis.rewriteServerScript(client.publicState, uploads, (start, end, replacement) => {
     if (start === end) output.appendLeft(scriptStart + start, replacement)
     else output.overwrite(scriptStart + start, scriptStart + end, replacement)
   })

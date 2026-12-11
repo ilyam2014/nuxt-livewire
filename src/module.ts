@@ -9,10 +9,16 @@ export default defineNuxtModule({
     const { resolve } = createResolver(import.meta.url)
     const runtimeDir = resolve('../src/runtime')
 
-    addImports({ name: 'state', from: resolve(runtimeDir, 'composables/state') })
+    addImports([
+      { name: 'state', from: resolve(runtimeDir, 'composables/state') },
+      { name: 'urlState', from: resolve(runtimeDir, 'composables/url-state') },
+      { name: 'paginate', from: resolve(runtimeDir, 'composables/paginate') },
+      { name: 'upload', from: resolve(runtimeDir, 'composables/upload') },
+    ])
 
     nuxt.options.alias['#server-action-runtime'] = resolve(runtimeDir, 'server/actions.ts')
     nuxt.options.alias['#server-action-model'] = resolve(runtimeDir, 'form-model.client.ts')
+    nuxt.options.alias['#server-action-pagination'] = resolve(runtimeDir, 'composables/paginate.ts')
     const components = new Map<string, string>()
     const clientComponents = new Map<string, string>()
     nuxt.hook('components:extend', (entries) => {

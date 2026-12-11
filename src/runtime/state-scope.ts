@@ -3,6 +3,7 @@ import { getCurrentInstance, type ComponentInternalInstance } from 'vue'
 interface StateScope {
   initial: unknown[]
   readers: Array<() => unknown>
+  query: URLSearchParams
 }
 
 export const stateScopes = new WeakMap<ComponentInternalInstance, StateScope>()

@@ -8,6 +8,8 @@ interface Binding {
   declaration?: ts.VariableDeclaration
   handler?: FunctionValue
   isState?: boolean
+  isQuery?: boolean
+  isUpload?: boolean
 }
 
 const vueAutoImports = new Set(['computed', 'isRef', 'reactive', 'ref', 'shallowReactive', 'shallowRef', 'toRef', 'toRefs', 'unref'])
@@ -42,8 +44,11 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
         if (!ts.isIdentifier(name) || !initializer) continue
 
         const handler = ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer) ? initializer : undefined
-        const isState = ts.isCallExpression(initializer) && ts.isIdentifier(initializer.expression) && initializer.expression.text === 'state'
-        bindings.set(name.text, { name, statement, declaration, handler, isState })
+        const call = ts.isCallExpression(initializer) && ts.isIdentifier(initializer.expression) ? initializer.expression.text : undefined
+        bindings.set(name.text, {
+          name, statement, declaration, handler,
+          isState: call === 'state' || call === 'urlState', isQuery: call === 'urlState', isUpload: call === 'upload',
+        })
       }
     } else if (ts.isImportDeclaration(statement) && statement.importClause) {
       const { name, namedBindings } = statement.importClause
@@ -62,6 +67,8 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
   }
 
   const stateNames = new Set([...bindings].filter(([, binding]) => binding.isState).map(([name]) => name))
+  const queryNames = new Set([...bindings].filter(([, binding]) => binding.isQuery).map(([name]) => name))
+  const uploadNames = new Set([...bindings].filter(([, binding]) => binding.isUpload).map(([name]) => name))
   let checker: ts.TypeChecker | undefined
 
   function getChecker() {
@@ -106,8 +113,9 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
   }
   collectClientScripts(file)
 
-  function usesServerImport(binding: Binding, serverActions: Set<string>, visited = new Set<Binding>()): boolean {
-    if (binding.isState || serverActions.has(binding.name.text) || visited.has(binding)) return false
+  function usesServerImport(binding: Binding, serverActions?: Set<string>, visited = new Set<Binding>()): boolean {
+    if (serverActions?.has(binding.name.text) || binding.isState || visited.has(binding)) return false
+    if (binding.isUpload) return true
     if (ts.isImportDeclaration(binding.statement)) {
       const { moduleSpecifier } = binding.statement
       return ts.isStringLiteral(moduleSpecifier) && isServerImport(moduleSpecifier.text)
@@ -155,7 +163,7 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
   function canReplay(name: string, visited = new Set<string>()): boolean {
     if (stateNames.has(name) || visited.has(name)) return true
     const binding = bindings.get(name)
-    if (!binding) return vueAutoImports.has(name) || expressionGlobals.has(name)
+    if (!binding) return name === 'paginate' || vueAutoImports.has(name) || expressionGlobals.has(name)
     if (ts.isImportDeclaration(binding.statement)) {
       return ts.isStringLiteral(binding.statement.moduleSpecifier) && binding.statement.moduleSpecifier.text === 'vue'
     }
@@ -190,12 +198,13 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
     helpers: Set<string>,
     autoComponents: Map<string, string>,
   ) {
-    const publicState = new Set([...fromTemplate].filter(name => stateNames.has(name)))
+    const publicState = new Set([...queryNames, ...[...fromTemplate].filter(name => stateNames.has(name))])
     const serverActions = new Set<string>()
     const checker = getChecker()
     const selected = new Set<Binding>()
     const stateRefs = new Set<string>()
     const autoImports = new Set<string>()
+    let needsPagination = references.has('paginate') && !bindings.has('paginate')
 
     const eventBindings = new Set<Binding>()
     function registerHandler(binding: Binding) {
@@ -259,7 +268,10 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
       if (ts.isIdentifier(node)) {
         const binding = referencedBinding(node)
         if (binding) select(binding)
-        else if (!checker.getSymbolAtLocation(node) && vueAutoImports.has(node.text)) autoImports.add(node.text)
+        else if (!checker.getSymbolAtLocation(node)) {
+          if (node.text === 'paginate') needsPagination = true
+          else if (vueAutoImports.has(node.text)) autoImports.add(node.text)
+        }
       }
       ts.forEachChild(node, visit)
     }
@@ -314,6 +326,7 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
 
     if (stateRefs.size) imports.add(`import { toRef as __clientStateRef } from 'vue'`)
     if (autoImports.size) imports.add(`import { ${[...autoImports].join(', ')} } from 'vue'`)
+    if (needsPagination) imports.add('import { paginate } from "#server-action-pagination"')
     const directiveHelper = 'withDirectives as _withDirectives'
     const vueHelpers = [...helpers].filter(helper => helper !== directiveHelper)
     if (helpers.has(directiveHelper)) imports.add(`import { captureModelDirectives as _withDirectives } from '#server-action-model'`)
@@ -324,7 +337,7 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
       const binding = bindings.get(name)
       const property = `[${JSON.stringify(name)}]`
       const getter = `get ${property}() { return ${name} }`
-      if (!binding) return autoComponents.has(name) ? [getter] : []
+      if (!binding) return autoComponents.has(name) || (name === 'paginate' && needsPagination) ? [getter] : []
       if (binding.isState) return []
       const mutable = binding.declaration && ((binding.declaration.parent as ts.VariableDeclarationList).flags & ts.NodeFlags.Let)
       return mutable && !serverActions.has(name) ? [getter, `set ${property}(value) { ${name} = value }`] : [getter]
@@ -348,7 +361,7 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
     }).outputText }
   }
 
-  function rewriteServerScript(publicState: Set<string>, replace: (start: number, end: number, replacement: string) => void) {
+  function rewriteServerScript(publicState: Set<string>, uploads: Set<string>, replace: (start: number, end: number, replacement: string) => void) {
     for (const [index, { call, callback }] of clientScripts.entries()) {
       replace(call.expression.getStart(file), call.expression.end, '__serverActions.queueClientCall')
       replace(callback.getStart(file), callback.end, String(index))
@@ -357,9 +370,11 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
     for (const statement of file.statements) {
       if (ts.isVariableStatement(statement)) {
         for (const { name, initializer } of statement.declarationList.declarations) {
-          if (!initializer || !ts.isIdentifier(name) || !publicState.has(name.text)) continue
+          if (!initializer || !ts.isIdentifier(name)) continue
+          const method = uploads.has(name.text) ? 'bindUpload' : publicState.has(name.text) ? 'bind' : undefined
+          if (!method) continue
           const start = initializer.getStart(file)
-          replace(start, start, `__serverActions.bind(${JSON.stringify(name.text)}, `)
+          replace(start, start, `__serverActions.${method}(${JSON.stringify(name.text)}, `)
           replace(initializer.end, initializer.end, ')')
         }
       }
@@ -371,8 +386,11 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
       (Boolean(bindings.get(name)?.handler) || usesState(name) && canReplay(name))
   }
 
-  return { stateNames, serverValues, componentImports, hasBinding: (name: string) => bindings.has(name) || serverValues.has(name),
-    usesState, clientChildReference, clientCode, rewriteServerScript }
+  return { stateNames, queryNames, uploadNames, serverValues, componentImports, hasBinding: (name: string) => bindings.has(name) || serverValues.has(name),
+    usesState, isServerOnly(name: string) {
+      const binding = bindings.get(name)
+      return binding ? usesServerImport(binding) : false
+    }, clientChildReference, clientCode, rewriteServerScript }
 }
 
 function variableKeyword(list: ts.VariableDeclarationList) {

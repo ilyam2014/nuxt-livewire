@@ -6,6 +6,7 @@
         <nav class="site-nav" aria-label="Examples">
           <NuxtLink to="/">Playground</NuxtLink>
           <NuxtLink to="/gallery">Gallery</NuxtLink>
+          <NuxtLink to="/data">Forms &amp; data</NuxtLink>
         </nav>
       </div>
     </header>

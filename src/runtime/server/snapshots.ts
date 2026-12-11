@@ -5,6 +5,7 @@ export interface Snapshot {
   actions: string[]
   clientKeys: string[]
   liveKeys: string[]
+  uploadKeys?: string[]
   errors?: ValidationErrors
 }
 
@@ -26,6 +27,7 @@ export interface ActionRender {
   previous: Snapshot
   changes: Record<string, unknown>
   args: unknown[]
+  files?: Map<string, File[]>
   next?: { snapshot: Snapshot, clientState: string, draftChanges: DraftChange[], clientCalls: ClientCall[], validationFailed: boolean }
 }
 
