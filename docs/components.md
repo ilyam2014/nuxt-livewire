@@ -18,7 +18,7 @@ export default defineNuxtConfig({
 })
 ```
 
-Зависимости и поддерживаемые версии Node.js заданы в [package.json](../package.json).
+Поддерживаются Node.js `^22.22.0`, `^24.15.0` и `>=26.0.0`.
 
 ## Объявление компонента
 

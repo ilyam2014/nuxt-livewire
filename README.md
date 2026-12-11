@@ -38,3 +38,15 @@ npm run dev
 Откройте / Open [playground](http://127.0.0.1:3000/).
 
 В Windows PowerShell можно использовать `npm.cmd`. In Windows PowerShell, you can use `npm.cmd`.
+
+## Сайт документации / Documentation site
+
+[Открыть документацию / Browse the documentation](https://ilyam2014.github.io/nuxt-livewire/)
+
+```sh
+npm run docs:dev
+npm run docs:build
+```
+
+Исходники сайта находятся в `docs/`, готовая сборка — в `docs/.vitepress/dist/`.
+The site uses the Markdown in `docs/` and builds to `docs/.vitepress/dist/`.
