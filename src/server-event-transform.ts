@@ -12,7 +12,11 @@ type ElementProp = ElementNode['props'][number]
 const modeledTags = new Set(['input', 'textarea', 'select'])
 const modelProps = new Set(['type', 'value', 'multiple', 'true-value', 'false-value'])
 const structuralDirectives = new Set(['if', 'else-if', 'else', 'for', 'once', 'memo'])
-const rootAttributes = ' :data-server-state="__serverActions.id" :data-server-component="__serverActions.name" :data-server-island="__serverActions.island" :data-client-state="__serverActions.clientState"'
+const rootAttributes = ' :data-server-state="__serverActions.id" :data-server-component="__serverActions.name" :data-server-island="__serverActions.island" :data-client-state="__serverActions.clientState" :data-server-errors="__serverActions.validationErrors"'
+
+function usesRequestContext(expression: string) {
+  return /\$(?:request|errors)\b/.test(expression)
+}
 
 function templatePropName(prop: ElementProp) {
   if (prop.type === 6) return prop.name
@@ -145,7 +149,7 @@ function processComponent(
     }
 
     function isClientBinding(name: string) {
-      return !scope.has(name) && (components.has(name) || analysis.clientChildReference(name))
+      return !scope.has(name) && (name === '$request' || name === '$errors' || components.has(name) || analysis.clientChildReference(name))
     }
 
     const clientAttributes = props.map(prop => {
@@ -194,7 +198,12 @@ function processComponent(
 
     const compiled = compileEventTemplate('div', [`:data-source='${escapeAttribute(source.content)}'`], 0, id, lang)
     return [...compiled.magicState].some(name => analysis.stateNames.has(name)) ||
-      [...compiled.references].some(name => !scope.has(name) && analysis.usesState(name))
+      [...compiled.references].some(name => !scope.has(name) && (name === '$request' || name === '$errors' || analysis.usesState(name)))
+  }
+
+  function hasReactiveCondition(node: TemplateNode) {
+    return 'tag' in node && node.props.some(prop => prop.type === 7 && (prop.name === 'if' || prop.name === 'else-if' || prop.name === 'show') &&
+      prop.exp?.type === 4 && usesRequestContext(prop.exp.content))
   }
 
   function visit(nodes: TemplateNodes, inheritedScope = new Set<string>(), inModeledSelect = false, inList = false, hasContainer = false) {
@@ -204,7 +213,9 @@ function processComponent(
         const expression = node.content.content.trim()
         const path = expression.replace(/^\$state\./, '')
         const [key = ''] = path.split('.', 1)
-        if (!inheritedScope.has(key) && analysis.stateNames.has(key) && /^[\w$]+(?:\.[\w$]+)*$/.test(path)) {
+        if (hasContainer && !inList && node.loc.start.offset >= activeListEnd && usesRequestContext(expression)) {
+          listRegions.push({ start: node.loc.start.offset, end: node.loc.end.offset, scope: inheritedScope })
+        } else if (!inheritedScope.has(key) && analysis.stateNames.has(key) && /^[\w$]+(?:\.[\w$]+)*$/.test(path)) {
           textBindings.push({ start: node.loc.start.offset, end: node.loc.end.offset, key, path })
           if (path !== expression) fromTemplate.add(key)
         }
@@ -213,7 +224,7 @@ function processComponent(
 
       if (hasContainer && node.ns === 0 && !inList && node.loc.start.offset >= activeListEnd && !hasDirective(node, 'else-if', 'else')) {
         const branches = conditionalBranches(node, nodes, index)
-        if (branches.every(hasNativeRows) && branches.some(branch => isReactiveLoop(branch, inheritedScope))) {
+        if (branches.every(hasNativeRows) && branches.some(branch => hasReactiveCondition(branch) || isReactiveLoop(branch, inheritedScope))) {
           activeListEnd = branches.at(-1)!.loc.end.offset
           listRegions.push({ start: node.loc.start.offset, end: activeListEnd, scope: inheritedScope })
         }
@@ -247,6 +258,20 @@ function processComponent(
       if (node.tagType === 0) {
         const attributeOffset = node.loc.start.offset + node.tag.length + 1
         const events = node.props.filter(prop => prop.type === 7 && prop.name === 'on')
+        const requestBindings: string[] = []
+        const requestPropNames: string[] = []
+        if (!inList && node.loc.start.offset >= activeListEnd) {
+          for (const prop of node.props) {
+            if (prop.type !== 7 || prop.name !== 'bind' || prop.arg?.type !== 4 || !prop.arg.isStatic ||
+              prop.exp?.type !== 4 || !usesRequestContext(prop.exp.content)) continue
+
+            const modifiers = prop.modifiers.map(modifier => modifier.content)
+            const name = modifiers.includes('camel') ? camelize(prop.arg.content) : prop.arg.content
+            const prefix = modifiers.includes('prop') ? '.' : modifiers.includes('attr') ? '^' : ''
+            requestPropNames.push(prefix + name)
+            requestBindings.push(prop.loc.source)
+          }
+        }
         const model = modeledTags.has(node.tag) ? node.props.find(prop => prop.type === 7 && prop.name === 'model') : undefined
         const modelBindings: string[] = []
         if (model?.type === 7 && !model.arg && model.exp?.type === 4) {
@@ -265,7 +290,8 @@ function processComponent(
             const name = ['v-model', ...nativeModifiers].join('.')
             modelBindings.push(`${name}='${escapeAttribute(path.clientExpression)}'`)
             for (const prop of node.props) {
-              if (modelProps.has(templatePropName(prop) ?? '') || (prop.type === 7 && prop.name === 'bind' && !prop.arg)) {
+              if (!requestBindings.includes(prop.loc.source) &&
+                (modelProps.has(templatePropName(prop) ?? '') || (prop.type === 7 && prop.name === 'bind' && !prop.arg))) {
                 modelBindings.push(prop.loc.source)
               }
             }
@@ -290,9 +316,11 @@ function processComponent(
           }
         }
 
-        if (events.length || modelBindings.length) {
+        if (events.length || modelBindings.length || requestBindings.length) {
           const index = renders.length
-          const compiled = compileEventTemplate(modelBindings.length ? node.tag : 'div', [...modelBindings, ...events.map(prop => prop.loc.source)], index, id, lang)
+          if (requestPropNames.length) requestBindings.push(`data-server-context-props='${escapeAttribute(requestPropNames.join(' '))}'`)
+          const compiled = compileEventTemplate(modelBindings.length || requestBindings.length ? node.tag : 'div',
+            [...modelBindings, ...requestBindings, ...events.map(prop => prop.loc.source)], index, id, lang)
           renders.push(compiled.render)
           for (const helper of compiled.helpers) helpers.add(helper)
           for (const name of compiled.magicState) fromTemplate.add(name)
@@ -355,7 +383,7 @@ function processComponent(
   })
   const bindings = [...client.serverActions].map(name => `[${JSON.stringify(name)}]: ${name}`).join(', ')
   const publicState = [...client.publicState].map(name => `[${JSON.stringify(name)}]: ${name}`).join(', ')
-  output.appendLeft(scriptStart, `\nimport { useServerActions as __useServerActions } from '#server-action-runtime'\nconst __serverActions = __useServerActions()\nconst $state = __serverActions.draft\n`)
+  output.appendLeft(scriptStart, `\nimport { useServerActions as __useServerActions } from '#server-action-runtime'\nconst __serverActions = __useServerActions()\nconst $state = __serverActions.draft\nconst $request = __serverActions.request\nconst $errors = __serverActions.errors\nconst $validate = __serverActions.validate\n`)
   output.appendLeft(script.loc.end.offset, `\nawait __serverActions.finish({ ${bindings} }, { ${publicState} }, ${JSON.stringify([...liveKeys])})\n`)
 
   return { server: { code: output.toString(), map: output.generateMap({ hires: true }) }, client: client.code }

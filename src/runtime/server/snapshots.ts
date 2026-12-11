@@ -1,8 +1,11 @@
+import type { ValidationErrors } from '../action-state.js'
+
 export interface Snapshot {
   values: string
   actions: string[]
   clientKeys: string[]
   liveKeys: string[]
+  errors?: ValidationErrors
 }
 
 export interface DraftChange {
@@ -23,7 +26,7 @@ export interface ActionRender {
   previous: Snapshot
   changes: Record<string, unknown>
   args: unknown[]
-  next?: { snapshot: Snapshot, clientState: string, draftChanges: DraftChange[], clientCalls: ClientCall[] }
+  next?: { snapshot: Snapshot, clientState: string, draftChanges: DraftChange[], clientCalls: ClientCall[], validationFailed: boolean }
 }
 
 interface Instance {

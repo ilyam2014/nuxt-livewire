@@ -1,6 +1,7 @@
 import { defineNuxtPlugin, useRuntimeConfig } from 'nuxt/app'
-import { createStaticVNode, defineComponent, h, hydrate, isRef, patchProp, reactive, render as renderVue, shallowRef, Suspense, toDisplayString, unref, watchEffect } from 'vue'
+import { computed, createStaticVNode, defineComponent, h, hydrate, isRef, patchProp, reactive, render as renderVue, shallowReadonly, shallowRef, Suspense, toDisplayString, unref, watchEffect } from 'vue'
 import clientModules from '#server-action-clients'
+import { idleRequest, type ValidationErrors } from './action-state.js'
 import { snapshotEventArguments } from './event-arguments.client.js'
 import { updateFormModel } from './form-model.client.js'
 import { collectLiveChanges, preserveLocalEdits, snapshotValue, type ModelPath } from './live-model.client.js'
@@ -35,10 +36,17 @@ function renderStateText(root: HTMLElement, state: State) {
 
 function createInstance(root: HTMLElement, id: string, onWrite: (path: ModelPath) => void) {
   const initialState = JSON.parse(root.dataset.clientState ?? '{}') as State
-  const baseline = snapshotState(initialState)
+  const baseline = shallowRef(snapshotState(initialState))
   const state = reactive(Object.assign(Object.create(null) as State, initialState))
   const serverState = trackServerWrites(state, onWrite)
   const element = shallowRef(new WeakRef(root))
+  const errors = shallowRef(JSON.parse(root.dataset.serverErrors ?? '{}') as ValidationErrors)
+  const request = reactive({
+    pending: idleRequest.pending,
+    action: idleRequest.action,
+    error: idleRequest.error,
+    dirty: computed(() => [...baseline.value].some(([key, value]) => JSON.stringify(state[key]) !== value)),
+  })
 
   watchEffect(() => {
     const target = element.value.deref()
@@ -47,6 +55,7 @@ function createInstance(root: HTMLElement, id: string, onWrite: (path: ModelPath
 
   return {
     id, state, serverState, baseline, element, client: undefined as Client | undefined, pending: Promise.resolve(),
+    request, requestView: shallowReadonly(request), errors,
     liveUpdates: new Map<string, PendingLiveUpdate>(),
   }
 }
@@ -58,11 +67,14 @@ function clearLiveUpdates(instance: Instance) {
   instance.liveUpdates.clear()
 }
 
-function eventContext(scope: State, state: State, serverState: State, bindings: State) {
+function eventContext(scope: State, instance: Instance, bindings: State) {
+  const { state, serverState, requestView, errors } = instance
   return new Proxy<State>(Object.create(null), {
     get(_target, key) {
       if (typeof key !== 'string') return
       if (key === '$state') return state
+      if (key === '$request') return requestView
+      if (key === '$errors') return errors.value
       if (Object.hasOwn(scope, key)) return scope[key]
       if (Object.hasOwn(state, key)) return serverState[key]
       if (Object.hasOwn(bindings, key)) return unref(bindings[key])
@@ -142,25 +154,29 @@ export default defineNuxtPlugin((app) => {
       }
       if (!current.element.value.deref()?.isConnected) return
 
-      const keys = [...current.baseline.keys()]
+      const previous = current.baseline.value
+      const keys = [...previous.keys()]
       const changes = update
-        ? collectLiveChanges(current.state, current.baseline, [update.path])
+        ? collectLiveChanges(current.state, previous, [update.path])
         : Object.fromEntries(keys
-            .filter(key => JSON.stringify(current.state[key]) !== current.baseline.get(key))
+            .filter(key => JSON.stringify(current.state[key]) !== previous.get(key))
             .map(key => [key, current.state[key]]))
       if (action === null && Object.keys(changes).length === 0) return
 
-      const submitted = new Map([...current.baseline, ...snapshotState(changes)])
+      const submitted = new Map([...previous, ...snapshotState(changes)])
+      current.request.pending = true
+      current.request.action = action
+      current.request.error = null
 
       const response = await fetch(endpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ id: current.id, action, changes, args: eventArgs }),
       })
-      if (!response.ok) throw new Error(`Server action failed with HTTP ${response.status}`)
+      if (!response.ok && response.status !== 422) throw new Error(`Server action failed with HTTP ${response.status}`)
 
-      const { html, clientState, draftChanges, clientCalls = [] } = await response.json() as {
-        html: string, clientState: State, draftChanges?: DraftChange[], clientCalls?: ClientCall[],
+      const { html, clientState, errors = {}, draftChanges, clientCalls = [] } = await response.json() as {
+        html: string, clientState: State, errors?: ValidationErrors, draftChanges?: DraftChange[], clientCalls?: ClientCall[],
       }
       const root = current.element.value.deref()
       if (!root?.isConnected) return
@@ -185,7 +201,8 @@ export default defineNuxtPlugin((app) => {
           delete current.state[key]
         }
       }
-      current.baseline = baseline
+      current.baseline.value = baseline
+      current.errors.value = errors
 
       patchServerDom(root, next)
       renderStateText(root, current.state)
@@ -200,7 +217,11 @@ export default defineNuxtPlugin((app) => {
         }
       }
     }).catch((error: unknown) => {
+      current.request.error = 'Request failed. Please try again.'
       console.error(error)
+    }).finally(() => {
+      current.request.pending = false
+      current.request.action = null
     })
     return current.pending
   }
@@ -232,9 +253,12 @@ export default defineNuxtPlugin((app) => {
     const stopEffect = watchEffect(() => {
       const render = client.renders[Number(binding.value.index)]
       const scope = JSON.parse(binding.value.scope) as State
-      const vnode = render?.(eventContext(scope, instance.state, instance.serverState, client.bindings), [])
+      const vnode = render?.(eventContext(scope, instance, client.bindings), [])
       model = updateFormModel(element, vnode, model, (path, delay) => scheduleLive(instance, path, delay))
-      const next = Object.fromEntries(Object.entries(vnode?.props ?? {}).filter(([name, value]) => name !== 'onUpdate:modelValue' && /^on[^a-z]/.test(name) && value != null))
+      const props = vnode?.props ?? {}
+      const contextProps = String(props['data-server-context-props'] ?? '').split(' ')
+      const next = Object.fromEntries(Object.entries(props).filter(([name, value]) =>
+        contextProps.includes(name) || (name !== 'onUpdate:modelValue' && /^on[^a-z]/.test(name) && value != null)))
       for (const name of new Set([...Object.keys(active), ...Object.keys(next)])) {
         if (active[name] !== next[name]) patchProp(element, name, active[name], next[name])
       }
@@ -280,7 +304,7 @@ export default defineNuxtPlugin((app) => {
     if (mounted?.instance === instance && mounted.data.index === data.index && mounted.data.scope === data.scope) return
 
     const scope = JSON.parse(data.scope) as State
-    const context = eventContext(scope, instance.state, instance.serverState, client.bindings)
+    const context = eventContext(scope, instance, client.bindings)
     const cache: unknown[] = []
     const view = () => render(context, cache)
     if (mounted?.instance === instance && mounted.data.index === data.index) {
@@ -314,7 +338,7 @@ export default defineNuxtPlugin((app) => {
     }
     mounted?.stop()
 
-    const context = shallowRef(eventContext(JSON.parse(scope) as State, instance.state, instance.serverState, client.bindings))
+    const context = shallowRef(eventContext(JSON.parse(scope) as State, instance, client.bindings))
     const cache: unknown[] = []
     const view = defineComponent({ setup: () => () => render(context.value, cache, undefined, context.value) })
     const clientOnly = host.hasAttribute('data-server-child-only')
@@ -327,7 +351,7 @@ export default defineNuxtPlugin((app) => {
       instance, index, scope,
       update(next: string) {
         registration.scope = next
-        context.value = eventContext(JSON.parse(next) as State, instance.state, instance.serverState, client.bindings)
+        context.value = eventContext(JSON.parse(next) as State, instance, client.bindings)
       },
       stop() {
         children.delete(host)

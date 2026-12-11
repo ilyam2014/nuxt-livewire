@@ -52,7 +52,11 @@ export default defineHandler(async (event) => {
     for (const cookie of response.headers.getSetCookie()) event.res.headers.append('set-cookie', cookie)
     const clientState = JSON.parse(render.next.clientState) as Record<string, unknown>
     storeInstance(id, { ...instance, snapshot: render.next.snapshot, updatedAt: Date.now(), pending: false })
-    return { html, clientState, draftChanges: render.next.draftChanges, clientCalls: render.next.clientCalls }
+    if (render.next.validationFailed) event.res.status = 422
+    return {
+      html, clientState, errors: render.next.snapshot.errors,
+      draftChanges: render.next.draftChanges, clientCalls: render.next.clientCalls,
+    }
   } finally {
     instance.pending = false
   }

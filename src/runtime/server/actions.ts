@@ -1,7 +1,9 @@
 import { createError, useNuxtApp, useRequestEvent } from 'nuxt/app'
 import { getCurrentInstance } from 'vue'
+import { idleRequest, type ValidationErrors } from '../action-state.js'
 import { stateScopes } from '../state-scope.js'
 import { actionRenderKey, storeInstance, type ActionRender, type ClientCall, type DraftChange } from './snapshots.js'
+import { FormValidationError, validate } from './validation.js'
 
 type ClientState = Record<string, { value: unknown }>
 
@@ -11,17 +13,24 @@ export function useServerActions() {
   const instance = getCurrentInstance()
   const island = app.ssrContext?.islandContext
   const draft = Object.create(null) as Record<string, unknown>
+  const errors = Object.create(null) as ValidationErrors
   let clientCalls: ClientCall[] | undefined
   function queueClientCall(index: number, ...args: unknown[]) {
     clientCalls?.push({ index, args: JSON.parse(JSON.stringify(args)) as unknown[] })
   }
   if (!event || !instance || !island || !event.url.pathname.startsWith('/__nuxt_island/')) {
-    return { id: undefined, name: undefined, island: undefined, clientState: undefined, draft, queueClientCall, bind: <T>(_name: string, value: T) => value, async finish() {} }
+    return {
+      id: undefined, name: undefined, island: undefined, clientState: undefined, validationErrors: undefined,
+      draft, errors, request: idleRequest, validate, queueClientCall,
+      bind: <T>(_name: string, value: T) => value,
+      async finish() {},
+    }
   }
 
   const route = event.url.pathname + event.url.search
   const request = event.context[actionRenderKey] as ActionRender | undefined
   const resume = request?.route === route ? request : undefined
+  Object.assign(errors, resume?.previous.errors)
   const id = resume?.id ?? crypto.randomUUID()
   const initial = resume ? JSON.parse(resume.previous.values) as unknown[] : []
   const scope = { initial, readers: [] as Array<() => unknown> }
@@ -33,6 +42,12 @@ export function useServerActions() {
     name: island.name,
     island: event.url.pathname,
     draft,
+    errors,
+    request: idleRequest,
+    validate,
+    get validationErrors() {
+      if (Object.keys(errors).length) return JSON.stringify(errors)
+    },
     queueClientCall,
     clientState: undefined as string | undefined,
     bind<T extends { value: unknown }>(name: string, value: T): T {
@@ -47,6 +62,7 @@ export function useServerActions() {
       const readClientState = () => JSON.stringify(Object.fromEntries(Object.entries(clientState).map(([key, field]) => [key, field.value])))
       let draftChanges: DraftChange[] = []
       const calls: ClientCall[] = []
+      let validationFailed = false
       if (resume) {
         const action = resume.action
         const handler = action !== null && Object.hasOwn(handlers, action) ? handlers[action] : undefined
@@ -57,11 +73,18 @@ export function useServerActions() {
           if (!applied.has(key)) field.value = value
         }
         if (handler) {
+          for (const key of Object.keys(errors)) delete errors[key]
           Object.assign(draft, JSON.parse(readClientState()))
           const before = new Map(clientKeys.map(key => [key, JSON.stringify(draft[key])]))
           clientCalls = calls
           try {
             await app.runWithContext(() => handler(...resume.args))
+          } catch (error) {
+            if (!(error instanceof FormValidationError)) throw error
+
+            validationFailed = true
+            Object.assign(errors, error.errors)
+            calls.length = 0
           } finally {
             clientCalls = undefined
           }
@@ -79,11 +102,12 @@ export function useServerActions() {
         actions: Object.keys(handlers),
         clientKeys,
         liveKeys,
+        errors,
       }
 
       event.res.headers.set('cache-control', 'no-store')
       if (resume) {
-        resume.next = { snapshot, clientState: renderedClientState, draftChanges, clientCalls: calls }
+        resume.next = { snapshot, clientState: renderedClientState, draftChanges, clientCalls: calls, validationFailed }
       } else if (snapshot.actions.length || snapshot.liveKeys.length) {
         storeInstance(id, { route, snapshot, updatedAt: Date.now(), pending: false })
       }

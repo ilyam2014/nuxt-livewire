@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { eq } from "drizzle-orm";
+import { z } from "zod";
 import { db } from "../../server/database";
 import { users } from "../../server/database/schema";
 
@@ -11,6 +12,10 @@ const editingUserId = state<number | null>(null);
 const editForm = state({ name: "", email: "" });
 const editError = state("");
 const SQLITE_CONSTRAINT_UNIQUE = 2067;
+const userEditSchema = z.object({
+  name: z.string().trim().min(1, "Enter a name."),
+  email: z.string().trim().pipe(z.email("Enter a valid email address.")),
+});
 
 function addUser() {
   const id = crypto.randomUUID();
@@ -41,17 +46,12 @@ function cancelEdit() {
   editError.value = "";
 }
 
-function saveUser() {
+async function saveUser() {
   const id = editingUserId.value;
   if (id === null) return;
 
-  const form = editForm.value;
-  const name = typeof form?.name === "string" ? form.name.trim() : "";
-  const email = typeof form?.email === "string" ? form.email.trim() : "";
-  if (!name || !/^[^\s@]+@[^\s@]+$/.test(email)) {
-    editError.value = "Enter a name and a valid email address.";
-    return;
-  }
+  editError.value = "";
+  const { name, email } = await $validate(userEditSchema, editForm.value);
 
   let updated: { name: string } | undefined;
   try {
@@ -95,18 +95,23 @@ function removeUser(id: number) {
       <h2 id="users-heading">Users</h2>
       <ul v-if="userList.length">
         <li v-for="user in userList" :key="user.id">
-          <form v-if="editingUserId === user.id" :aria-label="`Edit ${user.name}`" @submit.prevent="saveUser">
+          <form v-if="editingUserId === user.id" :aria-label="`Edit ${user.name}`" :aria-busy="$request.pending" novalidate @submit.prevent="saveUser">
             <label>
               Name
-              <input v-model.trim="editForm.name" name="name" required>
+              <input v-model.trim="editForm.name" name="name" required :aria-invalid="!!$errors.name?.[0]" :aria-describedby="$errors.name?.[0] ? 'edit-name-error' : undefined">
             </label>
+            <p v-if="$errors.name?.[0]" id="edit-name-error" role="alert">{{ $errors.name[0] }}</p>
             <label>
               Email
-              <input v-model.trim="editForm.email" name="email" type="email" required>
+              <input v-model.trim="editForm.email" name="email" type="email" required :aria-invalid="!!($errors.email?.[0] || editError)" :aria-describedby="$errors.email?.[0] || editError ? 'edit-email-error' : undefined">
             </label>
-            <button type="submit">Save</button>
-            <button type="button" @click="cancelEdit">Cancel</button>
-            <p v-if="editError" role="alert">{{ editError }}</p>
+            <p v-if="$errors.email?.[0] || editError" id="edit-email-error" role="alert">{{ $errors.email?.[0] || editError }}</p>
+            <p v-if="$errors['']?.[0]" role="alert">{{ $errors[''][0] }}</p>
+            <button type="submit" :disabled="$request.pending">
+              {{ $request.action === 'saveUser' ? 'Saving…' : 'Save' }}
+            </button>
+            <button type="button" :disabled="$request.pending" @click="cancelEdit">Cancel</button>
+            <p v-if="$request.dirty && !$request.pending">Unsent changes</p>
           </form>
           <template v-else>
             {{ user.name }} · {{ user.email }}
@@ -116,6 +121,7 @@ function removeUser(id: number) {
         </li>
       </ul>
       <p v-else>No users yet.</p>
+      <p v-if="$request.error" role="alert">{{ $request.error }}</p>
     </section>
     <section>
       <button type="button" @click="addUser">Add random user</button>

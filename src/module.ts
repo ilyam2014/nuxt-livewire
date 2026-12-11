@@ -72,9 +72,12 @@ export default defineNuxtModule({
       filename: 'types/server-action-state.d.ts',
       getContents: () => [
         'import "vue"',
+        `import type { RequestState, ValidationErrors } from ${JSON.stringify(resolve(runtimeDir, 'action-state'))}`,
+        `import type { validate } from ${JSON.stringify(resolve(runtimeDir, 'server/validation'))}`,
         'declare global { const $state: Record<string, any> }',
+        'declare global { const $request: Readonly<RequestState>; const $errors: Readonly<ValidationErrors>; const $validate: typeof validate }',
         'declare global { function js<Args extends unknown[]>(callback: (...args: Args) => unknown, ...args: Args): void }',
-        'declare module "vue" { interface ComponentCustomProperties { $state: Record<string, any> } }',
+        'declare module "vue" { interface ComponentCustomProperties { $state: Record<string, any>; $request: Readonly<RequestState>; $errors: Readonly<ValidationErrors> } }',
         '',
       ].join('\n'),
     })
