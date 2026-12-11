@@ -26,9 +26,25 @@ An experimental Nuxt 5 module for interactive `.server.vue` components and pages
 - `v-for` updates HTML rows from reactive state in the browser.
 - A nested `.vue` receives prop updates from bindings such as `:entry="$state.entry"` immediately in the browser. It renders on the server by default. Use `client-only` or the `.client.vue` suffix to mount it in the browser and `#fallback` to provide a placeholder.
 
-## Локальный запуск / Run locally
+## Установка / Installation
 
 Node.js `^22.22.0`, `^24.15.0` or `>=26.0.0`.
+
+В приложении Nuxt 5 с Nitro 3 / In a Nuxt 5 app with Nitro 3:
+
+```sh
+npm install nuxt-livewire
+```
+
+`nuxt.config.ts`
+
+```ts
+export default defineNuxtConfig({
+  modules: ['nuxt-livewire'],
+})
+```
+
+## Локальный запуск / Run locally
 
 ```sh
 npm ci

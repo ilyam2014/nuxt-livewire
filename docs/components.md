@@ -4,10 +4,10 @@
 
 ## Подключение модуля
 
-Для отдельного приложения на Nuxt 5 с Nitro 3 установите пакет из локальной копии репозитория. Сначала выполните `npm ci` в репозитории `nuxt-livewire`. Скрипт `prepare` соберёт точку входа пакета. Затем выполните команду в приложении, подставив путь к репозиторию.
+Установите пакет в приложении Nuxt 5 с Nitro 3.
 
 ```sh
-npm install -D --install-links ../nuxt-livewire
+npm install nuxt-livewire
 ```
 
 Добавьте `nuxt-livewire` в массив `modules` в `nuxt.config.ts`.

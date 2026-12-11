@@ -1,8 +1,13 @@
 {
   "name": "nuxt-livewire",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
+  "description": "Server actions and reactive state for Nuxt server components and pages.",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ilyam2014/nuxt-livewire.git"
+  },
+  "homepage": "https://ilyam2014.github.io/nuxt-livewire/",
   "exports": "./dist/module.js",
   "files": [
     "dist",
@@ -19,7 +24,7 @@
     "dev": "nuxt dev playground --host 127.0.0.1",
     "dev:prepare": "nuxt prepare playground",
     "dev:build": "nuxt build playground",
-    "prepare": "tsc -p tsconfig.build.json",
+    "prepack": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit && nuxt typecheck playground"
   },
   "dependencies": {
