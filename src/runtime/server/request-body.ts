@@ -6,6 +6,7 @@ interface ActionBody {
   changes?: unknown
   args?: unknown
   background?: unknown
+  parallel?: unknown
 }
 
 const maxFileBytes = 10 * 1024 * 1024

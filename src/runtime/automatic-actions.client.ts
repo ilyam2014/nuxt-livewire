@@ -30,6 +30,8 @@ export function bindAutomaticActions(element: Element, run: (action: string, arg
     if (index === key) return
     stop()
     key = index
+    const init = props['data-livewire-init'] as Trigger | undefined
+    if (init) run(init.action, init.args)
     let visible = false
     let fired = false
     if ((intersect || poll?.visible) && typeof IntersectionObserver !== 'undefined') {

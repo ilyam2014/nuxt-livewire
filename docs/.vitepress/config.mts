@@ -29,6 +29,7 @@ export default defineConfig({
           { text: 'Загрузка файлов', link: '/uploads' },
           { text: 'Пагинация', link: '/pagination' },
           { text: 'Вложенные компоненты', link: '/nesting' },
+          { text: 'Отложенная загрузка', link: '/nesting#отложенная-загрузка' },
           { text: 'Тестирование', link: '/testing' },
         ],
       },

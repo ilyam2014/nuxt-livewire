@@ -22,6 +22,8 @@ export interface MountOptions {
 
 interface Result {
   html: string
+  revision: number
+  rendered: boolean
   status: number
   inspection?: Inspection
   errors: ValidationErrors
@@ -68,9 +70,9 @@ export async function mountServerComponent(name: string, options: MountOptions =
     }))
     const status = response.status
     if (!response.ok && status !== 422) throw new Error(`${name}.${operation} failed with HTTP ${status}`)
-    const { html, errors = {}, events = [] } = await response.json() as Result
-    assert.equal(typeof html, 'string', `Missing HTML for ${name}`)
-    return { html, status, inspection, errors, events }
+    const { html, revision = 0, errors = {}, events = [] } = await response.json() as Result
+    if (!init) assert.equal(typeof html, 'string', `Missing HTML for ${name}`)
+    return { html: html ?? '', revision, rendered: typeof html === 'string', status, inspection, errors, events }
   }
   const props = serializeIslandProps(options.props)
   const context: Record<string, string> = options.url ? { url: options.url } : {}
@@ -99,6 +101,7 @@ export class ServerComponentTest {
   private readonly name: string
   private readonly send: Send
   private result: Result
+  private htmlRevision = 0
   private readonly draft = new Map<string, unknown>()
   private readonly files = new Map<string, File[]>()
 
@@ -154,7 +157,9 @@ export class ServerComponentTest {
   }
 
   private async request(action: string | null, args: unknown[], options: { livePath?: string, background?: boolean } = {}) {
-    const { livePath, background = false } = options
+    const { livePath } = options
+    const parallel = !!action && this.snapshot.parallel.includes(action)
+    const background = parallel || !!options.background
     const edits = new Map<string, unknown>()
     if (!background) {
       for (const [path, value] of this.draft) {
@@ -166,10 +171,15 @@ export class ServerComponentTest {
       if (livePath) this.draft.delete(livePath)
       return this
     }
-    const payload = { id: this.snapshot.id, action, args, changes, background }
+    const payload = { id: this.snapshot.id, action, args, changes, background, parallel }
     const files = action !== null && !background ? new Map(this.files) : undefined
-    this.result = await this.send('/api/_server-action', { method: 'POST', ...encodeAction(payload, files) }, action ?? 'sync')
-    if (this.status !== 422) {
+    const result = await this.send('/api/_server-action', { method: 'POST', ...encodeAction(payload, files) }, action ?? 'sync')
+    if (result.rendered && result.revision > this.htmlRevision) {
+      this.htmlRevision = result.revision
+      this.result.html = result.html
+    }
+    if (result.revision >= this.result.revision) this.result = { ...result, html: this.html }
+    if (result.status !== 422) {
       // Only clear what was submitted. A test may simulate typing during a request.
       for (const [path, value] of edits) {
         if (Object.is(this.draft.get(path), value)) this.draft.delete(path)
@@ -194,6 +204,11 @@ export class ServerComponentTest {
   /** Deliver an incoming event to this component's registered listeners. */
   dispatch(name: string, ...args: unknown[]) {
     return this.request(`@event:${name}`, args, { background: true })
+  }
+
+  assertRenderless() {
+    assert.equal(this.result.rendered, false, `Expected no HTML from ${this.name}`)
+    return this
   }
 
   assertState(path: string, expected: unknown) {

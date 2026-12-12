@@ -23,7 +23,9 @@ export function manageChild(host: Element) {
 }
 
 export function patchServerDom(current: Element, next: Element, island = current.getAttribute('data-server-island')) {
-  patchAttributes(current, next)
+  const ignore = current.getAttribute('data-livewire-ignore')
+  if (ignore === 'all') return
+  if (ignore !== 'self') patchAttributes(current, next)
   if (managedChildren.has(current)) return
 
   const children = [...next.childNodes]
@@ -104,6 +106,8 @@ function moveBefore(parent: Element, start: Node, end: Node | undefined, anchor:
 
 function nodeKey(node: Node) {
   if (!(node instanceof Element)) return null
+  const ignored = node.getAttribute('data-livewire-ignore')
+  if (ignored) return 'ignore:' + node.getAttribute('data-livewire-ignore-id') + ':' + (node.getAttribute('data-server-event-key') ?? '')
   const child = node.getAttribute('data-server-child')
   if (child !== null) return `child:${child}:${node.getAttribute('data-server-child-key') ?? ''}`
   const start = node.getAttribute('data-server-loop')

@@ -8,6 +8,8 @@
           <NuxtLink to="/gallery">Gallery</NuxtLink>
           <NuxtLink to="/data">Forms &amp; data</NuxtLink>
           <NuxtLink to="/activity">Activity</NuxtLink>
+          <NuxtLink to="/actions">Actions</NuxtLink>
+          <NuxtLink to="/loading">Loading</NuxtLink>
         </nav>
       </div>
     </header>

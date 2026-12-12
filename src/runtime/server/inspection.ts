@@ -6,6 +6,7 @@ export interface Inspection {
   id: string
   state: Record<string, unknown>
   clientKeys: string[]
+  parallel: string[]
 }
 
 export function getInspector(context: object): ((snapshot: Inspection) => void) | undefined {

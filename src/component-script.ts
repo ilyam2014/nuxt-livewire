@@ -19,6 +19,8 @@ export const lifecycleNames = ['onInit', 'onHydrate', 'onStateUpdating', 'onStat
 export function analyzeComponentScript(source: string, lang: string | undefined, isServerImport: (specifier: string) => boolean) {
   const file = ts.createSourceFile(`component.${lang ?? 'js'}`, source, ts.ScriptTarget.Latest, true)
   const bindings = new Map<string, Binding>()
+  const actionModes = new Map<string, { render: boolean, parallel: boolean }>()
+  const exposedActions = new Set<string>()
   const serverValues = new Set<string>()
   const componentImports = new Map<string, string>()
 
@@ -28,6 +30,15 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
   }
 
   for (const statement of file.statements) {
+    if (ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression) &&
+      ts.isIdentifier(statement.expression.expression) && statement.expression.expression.text === 'defineExpose') {
+      const fields = statement.expression.arguments[0]
+      if (fields && ts.isObjectLiteralExpression(fields)) {
+        for (const field of fields.properties) {
+          if (ts.isShorthandPropertyAssignment(field)) exposedActions.add(field.name.text)
+        }
+      }
+    }
     if (ts.isFunctionDeclaration(statement) && statement.name && statement.body) {
       bindings.set(statement.name.text, { name: statement.name, statement, handler: statement })
     } else if (ts.isVariableStatement(statement)) {
@@ -96,6 +107,27 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
   }
 
   const lifecycle = new Set<string>()
+  for (const [name, binding] of bindings) {
+    const call = binding.declaration?.initializer
+    if (!call || !ts.isCallExpression(call) || !ts.isIdentifier(call.expression) ||
+      call.expression.text !== 'action' || getChecker().getSymbolAtLocation(call.expression)) continue
+    const [handler, options] = call.arguments
+    if (!handler || !(ts.isArrowFunction(handler) || ts.isFunctionExpression(handler)) ||
+      call.arguments.length > 2 || (options && !ts.isObjectLiteralExpression(options))) {
+      throw new Error(`Invalid action "${name}". Use action(fn, { render: false, parallel: true }) with an inline function.`)
+    }
+    const modes = { render: true, parallel: false }
+    for (const option of options?.properties ?? []) {
+      if (!ts.isPropertyAssignment(option) || !(ts.isIdentifier(option.name) || ts.isStringLiteral(option.name)) ||
+        (option.name.text !== 'render' && option.name.text !== 'parallel') ||
+        ![ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(option.initializer.kind)) {
+        throw new Error(`Invalid option in action "${name}". Use literal booleans for render and parallel.`)
+      }
+      modes[option.name.text] = option.initializer.kind === ts.SyntaxKind.TrueKeyword
+    }
+    binding.handler = handler
+    actionModes.set(name, modes)
+  }
   const clientScripts: Array<{ call: ts.CallExpression, callback: ts.ArrowFunction | ts.FunctionExpression }> = []
   function collectClientScripts(node: ts.Node) {
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && lifecycleNames.includes(node.expression.text) &&
@@ -203,7 +235,7 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
     autoComponents: Map<string, string>,
   ) {
     const publicState = new Set([...queryNames, ...[...fromTemplate].filter(name => stateNames.has(name))])
-    const serverActions = new Set<string>()
+    const serverActions = new Set([...actionModes.keys(), ...[...exposedActions].filter(name => bindings.get(name)?.handler)])
     const checker = getChecker()
     const selected = new Set<Binding>()
     const stateRefs = new Set<string>()
@@ -354,7 +386,7 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
       ...renders,
       ...lists,
       ...children,
-      'export default function createHandlers($state: Record<string, unknown>, __dispatch: (action: string, args: unknown[]) => unknown, __serverState: Record<string, unknown>) {',
+      'export default function createHandlers($state: Record<string, unknown>, __dispatch: (action: string, args: unknown[]) => unknown, __serverState: Record<string, unknown>, $refs: Record<string, unknown>) {',
       ...refs, ...actions, ...declarations,
       `return { bindings: { ${exposed.join(', ')} }, renders: [${renderNames.join(', ')}], lists: [${listNames.join(', ')}], children: [${childNames.join(', ')}], scripts: [${clientScripts.map(({ callback }) => callback.getText(file)).join(', ')}] }`,
       '}',
@@ -366,6 +398,12 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
   }
 
   function rewriteServerScript(publicState: Set<string>, uploads: Set<string>, replace: (start: number, end: number, replacement: string) => void) {
+    for (const [name] of actionModes) {
+      const { declaration, handler } = bindings.get(name)!
+      const initializer = declaration!.initializer!
+      replace(initializer.getStart(file), handler!.getStart(file), '')
+      replace(handler!.end, initializer.end, '')
+    }
     for (const [index, { call, callback }] of clientScripts.entries()) {
       replace(call.expression.getStart(file), call.expression.end, '__serverActions.queueClientCall')
       replace(callback.getStart(file), callback.end, String(index))
@@ -390,7 +428,7 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
       (Boolean(bindings.get(name)?.handler) || usesState(name) && canReplay(name))
   }
 
-  return { stateNames, queryNames, uploadNames, serverValues, componentImports, lifecycle,
+  return { stateNames, queryNames, uploadNames, serverValues, componentImports, lifecycle, exposedActions, actionModes,
     isHandler: (name: string) => Boolean(bindings.get(name)?.handler),
     hasBinding: (name: string) => bindings.has(name) || serverValues.has(name),
     usesState, isServerOnly(name: string) {

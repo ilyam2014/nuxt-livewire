@@ -1,9 +1,11 @@
 import { defineNuxtPlugin, useRuntimeConfig } from 'nuxt/app'
 import { computed, createStaticVNode, defineComponent, h, hydrate, isRef, patchProp, reactive, render as renderVue, shallowReactive, shallowReadonly, shallowRef, Suspense, toDisplayString, unref, watchEffect } from 'vue'
 import clientModules from '#server-action-clients'
+import { componentRefs } from './component-refs.js'
 import { idleRequest, type ValidationErrors } from './action-state.js'
 import { bindAutomaticActions } from './automatic-actions.client.js'
 import type { ComponentEvent } from './server/lifecycle.js'
+import { applyOffline, confirmEvent } from './directives.client.js'
 import { snapshotEventArguments } from './event-arguments.client.js'
 import { updateFormModel } from './form-model.client.js'
 import { collectLiveChanges, preserveLocalEdits, snapshotValue, type ModelPath } from './live-model.client.js'
@@ -13,7 +15,7 @@ import { mountServerList } from './server-list.client.js'
 import { trackServerWrites } from './server-state.client.js'
 import { bindUpload } from './upload.client.js'
 import { encodeAction } from './encode-action.js'
-import type { ClientCall, DraftChange } from './server/snapshots.js'
+import type { ClientCall, DraftChange, RefCall } from './server/snapshots.js'
 
 const rootSelector = '[data-server-state]'
 const eventSelector = '[data-server-events]'
@@ -60,6 +62,10 @@ function createInstance(root: HTMLElement, id: string, onWrite: (path: ModelPath
   })
 
   return {
+    refs: undefined as ReturnType<typeof componentRefs>,
+    parallel: new Set<string>(JSON.parse(root.dataset.serverParallel ?? '[]')),
+    active: new Map<symbol, string | null>(),
+    revision: 0, htmlRevision: 0,
     id, state, serverState, baseline, element, client: undefined as Client | undefined, pending: Promise.resolve(),
     request, requestView: shallowReadonly(request), errors, files,
     query: JSON.parse(root.dataset.serverQuery ?? '{}') as Record<string, QueryBinding>,
@@ -79,6 +85,7 @@ function eventContext(scope: State, instance: Instance, bindings: State) {
   return new Proxy<State>(Object.create(null), {
     get(_target, key) {
       if (typeof key !== 'string') return
+      if (key === '$refs') return instance.refs
       if (key === '$state') return state
       if (key === '$request') return requestView
       if (key === '$errors') return errors.value
@@ -104,6 +111,9 @@ function eventContext(scope: State, instance: Instance, bindings: State) {
 
 export default defineNuxtPlugin((app) => {
   const endpoint = `${useRuntimeConfig().app.baseURL.replace(/\/$/, '')}/api/_server-action`
+  const offline = shallowRef(!navigator.onLine)
+  window.addEventListener('offline', () => { offline.value = true })
+  window.addEventListener('online', () => { offline.value = false })
   const instances = new WeakMap<HTMLElement, Instance>()
   const instancesById = new Map<string, Instance>()
   type BindingData = { index: string, scope: string }
@@ -131,14 +141,28 @@ export default defineNuxtPlugin((app) => {
     instances.set(root, instance)
     instancesById.set(id, instance)
 
+    instance.refs ??= componentRefs((ref, action, args) => callChild(instance, { ref, action, args }))
     const name = root.dataset.serverComponent
     const createClient = name && Object.hasOwn(clientModules, name) ? clientModules[name] : undefined
     if (!instance.client && createClient) {
       app.runWithContext(() => {
-        instance.client = createClient(instance.state, (action, args) => dispatch(instance, action, args), instance.serverState)
+        instance.client = createClient(instance.state, (action, args) => dispatch(instance, action, args), instance.serverState, instance.refs)
       })
     }
     return instance
+  }
+
+  function callChild(parent: Instance, { ref, action, args }: RefCall) {
+    const root = parent.element.value.deref()
+    if (!root?.isConnected) return
+    const children = [...root.querySelectorAll<HTMLElement>('[data-server-state][data-server-ref]')]
+      .filter(el => el.dataset.serverRef === ref && el.parentElement?.closest(rootSelector) === root)
+    if (children.length !== 1) {
+      console.warn(`Expected one child server component with ref "${ref}", found ${children.length}`)
+      return
+    }
+    const child = children[0]!
+    return dispatch(getInstance(child, child.dataset.serverState!), action, args)
   }
 
   function scheduleLive(current: Instance, path: ModelPath, delay = defaultLiveDelay) {
@@ -167,10 +191,13 @@ export default defineNuxtPlugin((app) => {
 
   function dispatch(current: Instance, action: string | null, args: unknown[],
     { update, background, chain = [] }: { update?: PendingLiveUpdate, background?: boolean, chain?: string[] } = {}) {
+    const parallel = !!action && current.parallel.has(action)
+    if (parallel) background = true
+    const token = Symbol()
     const submit = action !== null && !background
     if (submit) clearLiveUpdates(current)
     const eventArgs = snapshotEventArguments(args)
-    current.pending = current.pending.then(async () => {
+    const task = (parallel ? Promise.resolve() : current.pending).then(async () => {
       if (update) {
         if (current.liveUpdates.get(update.key) !== update) return
         current.liveUpdates.delete(update.key)
@@ -185,70 +212,84 @@ export default defineNuxtPlugin((app) => {
             .map(key => [key, current.state[key]]))
       if (action === null && Object.keys(changes).length === 0) return
 
-      const submitted = new Map([...previous, ...snapshotState(changes)])
+      const submittedChanges = snapshotState(changes)
       const submittedFiles = submit ? new Map(current.files) : undefined
+      current.active.set(token, action)
       current.request.pending = true
       current.request.action = action
       current.request.error = null
 
       const response = await fetch(endpoint, {
         method: 'POST',
-        ...encodeAction({ id: current.id, action, changes, args: eventArgs, background }, submittedFiles),
+        ...encodeAction({ id: current.id, action, changes, args: eventArgs, background, parallel }, submittedFiles),
       })
       if (response.status === 413 && submittedFiles?.size) {
         current.request.error = 'Select up to 10 files with a combined size of at most 10 MiB.'
         return
       }
+      if (response.status === 409) {
+        current.request.error = 'Concurrent update conflict. Please try again.'
+        return
+      }
       if (!response.ok && response.status !== 422) throw new Error(`Server action failed with HTTP ${response.status}`)
 
-      const { html, clientState, errors = {}, draftChanges, clientCalls = [], events = [] } = await response.json() as {
-        html: string, clientState: State, errors?: ValidationErrors, draftChanges?: DraftChange[], clientCalls?: ClientCall[],
+      const { html, revision, clientState, errors = {}, draftChanges, clientCalls = [], events = [], refCalls = [] } = await response.json() as {
+        html?: string, revision: number, refCalls?: RefCall[], clientState: State, errors?: ValidationErrors, draftChanges?: DraftChange[], clientCalls?: ClientCall[],
         events?: ComponentEvent[],
       }
       const root = current.element.value.deref()
       if (!root?.isConnected) return
 
-      const template = document.createElement('template')
-      template.innerHTML = html
-      const next = template.content.querySelector<HTMLElement>(rootSelector)
-      if (!next || next.tagName !== root.tagName || next.dataset.serverState !== current.id) {
-        throw new Error('Server action rendered an incompatible root element')
-      }
-
-      const baseline = snapshotState(clientState)
-      const drafts = new Map(draftChanges?.map(change => [change.key, change]))
-      for (const key of new Set([...keys, ...baseline.keys()])) {
-        // A pre-update hook can reject a change before it reaches the server snapshot.
-        if (response.status === 422 && Object.hasOwn(changes, key)) continue
-        const draft = drafts.get(key)
-        const value = draft ? preserveLocalEdits(clientState[key], snapshotValue(draft.before), snapshotValue(draft.after)) : clientState[key]
-        if (JSON.stringify(current.state[key]) !== submitted.get(key)) {
-          current.state[key] = preserveLocalEdits(value, snapshotValue(submitted.get(key)), current.state[key])
-        } else if (baseline.has(key) || draft) {
-          current.state[key] = value
-        } else {
-          delete current.state[key]
+      let next: HTMLElement | null = null
+      if (html !== undefined && revision > current.htmlRevision) {
+        const template = document.createElement('template')
+        template.innerHTML = html
+        next = template.content.querySelector<HTMLElement>(rootSelector)
+        if (!next || next.tagName !== root.tagName || next.dataset.serverState !== current.id) {
+          throw new Error('Server action rendered an incompatible root element')
         }
       }
-      current.baseline.value = baseline
-      current.errors.value = errors
+
+      if (revision > current.revision) {
+        current.revision = revision
+        const baseline = snapshotState(clientState)
+        const submitted = new Map([...current.baseline.value, ...submittedChanges])
+        const drafts = new Map(draftChanges?.map(change => [change.key, change]))
+        for (const key of new Set([...submitted.keys(), ...baseline.keys()])) {
+          // A pre-update hook can reject a change before it reaches the server snapshot.
+          if (response.status === 422 && Object.hasOwn(changes, key)) continue
+          const draft = drafts.get(key)
+          const value = draft ? preserveLocalEdits(clientState[key], snapshotValue(draft.before), snapshotValue(draft.after)) : clientState[key]
+          if (JSON.stringify(current.state[key]) !== submitted.get(key)) {
+            current.state[key] = preserveLocalEdits(value, snapshotValue(submitted.get(key)), current.state[key])
+          } else if (baseline.has(key) || draft) {
+            current.state[key] = value
+          } else {
+            delete current.state[key]
+          }
+        }
+        current.baseline.value = baseline
+        current.errors.value = errors
+        if (Object.keys(current.query).length) {
+          const url = new URL(window.location.href)
+          const previousQuery = url.searchParams.toString()
+          updateQueryParameters(url.searchParams, current.query, previous, clientState)
+          if (previousQuery !== url.searchParams.toString()) history.replaceState(history.state, '', url)
+        }
+      }
+      if (next) {
+        current.htmlRevision = revision
+        patchServerDom(root, next)
+        renderStateText(root, current.state)
+        scanBindings(root, true)
+      }
       if (response.ok) {
         for (const [key, group] of submittedFiles ?? []) {
           if (current.files.get(key) === group) current.files.delete(key)
         }
+        deliver(events, chain)
+        for (const call of refCalls) callChild(current, call)
       }
-
-      if (Object.keys(current.query).length) {
-        const url = new URL(window.location.href)
-        const previousQuery = url.searchParams.toString()
-        updateQueryParameters(url.searchParams, current.query, previous, clientState)
-        if (previousQuery !== url.searchParams.toString()) history.replaceState(history.state, '', url)
-      }
-
-      patchServerDom(root, next)
-      renderStateText(root, current.state)
-      scanBindings(root, true)
-      if (response.ok) deliver(events, chain)
       for (const { index, args } of clientCalls) {
         const script = current.client?.scripts?.[index]
         if (!script) continue
@@ -262,10 +303,12 @@ export default defineNuxtPlugin((app) => {
       current.request.error = 'Request failed. Please try again.'
       console.error(error)
     }).finally(() => {
-      current.request.pending = false
-      current.request.action = null
+      current.active.delete(token)
+      current.request.pending = current.active.size > 0
+      current.request.action = [...current.active.values()].at(-1) ?? null
     })
-    return current.pending
+    if (!parallel) current.pending = task
+    return task
   }
 
   function bindEvents(element: Element, refresh = false) {
@@ -303,7 +346,7 @@ export default defineNuxtPlugin((app) => {
       const vnode = render?.(eventContext(scope, instance, client.bindings), [])
       model = updateFormModel(element, vnode, model, (path, delay) => scheduleLive(instance, path, delay))
       const props = vnode?.props ?? {}
-      if (props['data-livewire-poll'] || props['data-livewire-intersect']) {
+      if (props['data-livewire-init'] || props['data-livewire-poll'] || props['data-livewire-intersect']) {
         automatic ??= bindAutomaticActions(element,
           (action, args) => dispatch(instance, action, args, { background: true }),
           () => instance.request.pending)
@@ -315,10 +358,16 @@ export default defineNuxtPlugin((app) => {
       const contextProps = String(props['data-server-context-props'] ?? '').split(' ')
       const next = Object.fromEntries(Object.entries(props).filter(([name, value]) =>
         contextProps.includes(name) || (name !== 'onUpdate:modelValue' && /^on[^a-z]/.test(name) && value != null)))
+      if (props['data-livewire-confirm']) {
+        for (const name of Object.keys(next)) {
+          if (/^on[^a-z]/.test(name)) next[name] = confirmEvent(props['data-livewire-confirm'], next[name])
+        }
+      }
       for (const name of new Set([...Object.keys(active), ...Object.keys(next)])) {
         if (active[name] !== next[name]) patchProp(element, name, active[name], next[name])
       }
       active = next
+      if (props['data-livewire-offline']) applyOffline(element, props['data-livewire-offline'], offline.value, active)
     })
 
     listeners.set(element, {
@@ -402,7 +451,10 @@ export default defineNuxtPlugin((app) => {
     const view = defineComponent({ setup: () => () => render(context.value, cache, undefined, context.value) })
     const clientOnly = host.hasAttribute('data-server-child-only')
     const fallback = clientOnly && host.childNodes.length ? createStaticVNode(host.innerHTML, host.childNodes.length) : undefined
-    const vnode = h(Suspense, null, { default: () => h(view), fallback: () => fallback })
+    // Suspense has no component instance to propagate appContext to its children.
+    const vnode = h(defineComponent({
+      setup: () => () => h(Suspense, null, { default: () => h(view), fallback: () => fallback }),
+    }))
     vnode.appContext = app.vueApp._context
 
     const unmanage = manageChild(host)

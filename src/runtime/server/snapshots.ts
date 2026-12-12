@@ -3,6 +3,8 @@ import type { ComponentEvent } from './lifecycle.js'
 import type { Inspection } from './inspection.js'
 
 export interface Snapshot {
+  revision?: number
+  parallel?: string[]
   values: string
   actions: string[]
   clientKeys: string[]
@@ -22,7 +24,15 @@ export interface ClientCall {
   args: unknown[]
 }
 
+export interface RefCall {
+  ref: string
+  action: string
+  args: unknown[]
+}
+
 export interface ActionRender {
+  conflict?: boolean
+  acquire?: () => Promise<Snapshot | undefined>
   inspect?: (snapshot: Inspection) => void
   id: string
   action: string | null
@@ -32,7 +42,16 @@ export interface ActionRender {
   changes: Record<string, unknown>
   args: unknown[]
   files?: Map<string, File[]>
-  next?: { snapshot: Snapshot, clientState: string, draftChanges: DraftChange[], clientCalls: ClientCall[], events: ComponentEvent[], validationFailed: boolean }
+  next?: {
+    skipRender: boolean
+    refCalls: RefCall[]
+    snapshot: Snapshot
+    clientState: string
+    draftChanges: DraftChange[]
+    clientCalls: ClientCall[]
+    events: ComponentEvent[]
+    validationFailed: boolean
+  }
 }
 
 export const actionRenderKey = 'nuxtLivewireActionRender'

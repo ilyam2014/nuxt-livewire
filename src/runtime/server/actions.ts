@@ -4,9 +4,11 @@ import { idleRequest, type ValidationErrors } from '../action-state.js'
 import { queryBindings } from '../composables/url-state.js'
 import { matchesQueryType, type QueryBinding } from '../query-state.js'
 import { stateScopes } from '../state-scope.js'
+import { componentRefs } from '../component-refs.js'
+import { rebaseState } from './parallel.js'
 import { createLifecycle } from './lifecycle.js'
 import { getInspector } from './inspection.js'
-import { actionRenderKey, type ActionRender, type ClientCall, type DraftChange } from './snapshots.js'
+import { actionRenderKey, type ActionRender, type ClientCall, type DraftChange, type RefCall } from './snapshots.js'
 import { useSnapshotStorage } from './storage.js'
 import { FormValidationError, validate } from './validation.js'
 
@@ -20,12 +22,17 @@ export function useServerActions(deferChanges = false) {
   const island = app.ssrContext?.islandContext
   const draft = Object.create(null) as Record<string, unknown>
   const errors = Object.create(null) as ValidationErrors
+  const refCalls: RefCall[] = []
+  const refs = componentRefs((ref, action, args) => {
+    if (clientCalls) refCalls.push({ ref, action, args: JSON.parse(JSON.stringify(args)) })
+  })
   let clientCalls: ClientCall[] | undefined
   function queueClientCall(index: number, ...args: unknown[]) {
     clientCalls?.push({ index, args: JSON.parse(JSON.stringify(args)) as unknown[] })
   }
   if (!event || !instance || !island || !event.url.pathname.startsWith('/__nuxt_island/')) {
     return {
+      refs, skipRender: false, parallelNames: undefined,
       id: undefined, name: undefined, island: undefined, clientState: undefined, validationErrors: undefined, queryState: undefined,
       draft, errors, request: idleRequest, validate, queueClientCall, api: lifecycle.api, listenerNames: undefined, inspect: undefined,
       bind: <T>(_name: string, value: T) => value,
@@ -45,6 +52,7 @@ export function useServerActions(deferChanges = false) {
   const initial = resume ? JSON.parse(resume.previous.values) as unknown[] : []
   const scope = {
     initial,
+    writers: [] as Array<(value: unknown) => void>,
     readers: [] as Array<() => unknown>,
     query: new URL(island.url ?? '/', 'http://localhost').searchParams,
   }
@@ -54,7 +62,7 @@ export function useServerActions(deferChanges = false) {
   const query = Object.create(null) as Record<string, QueryBinding>
 
   const component = {
-    id,
+    id, refs, skipRender: false, parallelNames: undefined as string | undefined,
     inspect: resume?.inspect ?? getInspector(event.context),
     api: lifecycle.api,
     get listenerNames() {
@@ -92,15 +100,19 @@ export function useServerActions(deferChanges = false) {
       value.value = resume?.files?.get(name) ?? []
       return value
     },
-    async finish(handlers: Record<string, (...args: unknown[]) => unknown>, clientState: ClientState, liveKeys: string[] = []) {
+    async finish(handlers: Record<string, (...args: unknown[]) => unknown>, clientState: ClientState, liveKeys: string[] = [],
+      modes: { parallel: string[], renderless: string[] } = { parallel: [], renderless: [] }) {
+      if (modes.parallel.length) component.parallelNames = JSON.stringify(modes.parallel)
+      let revision = resume?.previous.revision ?? 0
       const clientKeys = Object.keys(clientState)
       const readClientState = () => JSON.stringify(Object.fromEntries(Object.entries(clientState).map(([key, field]) => [key, field.value])))
       let draftChanges: DraftChange[] = []
       const calls: ClientCall[] = []
-      let validationFailed = false
+      let validation: ValidationErrors | undefined
       for (const [name, group] of lifecycle.listeners) handlers[`@event:${name}`] = group.run
       if (resume) {
         const action = resume.action
+        if (resume.acquire && (!action || !modes.parallel.includes(action))) throw createError({ status: 400 })
         const handler = action !== null && Object.hasOwn(handlers, action) ? handlers[action] : undefined
         if (action !== null && !handler) throw createError({ status: 404 })
         if (handler && !resume.background) {
@@ -127,23 +139,38 @@ export function useServerActions(deferChanges = false) {
           }
         } catch (error) {
           if (!(error instanceof FormValidationError)) throw error
-          validationFailed = true
+          validation = error.errors
           Object.assign(errors, error.errors)
           calls.length = 0
+          refCalls.length = 0
           lifecycle.events.length = 0
         } finally {
           clientCalls = undefined
         }
+        if (resume.acquire) {
+          const latest = await resume.acquire()
+          if (!latest || !rebaseState(scope, resume.previous, latest)) {
+            resume.conflict = true
+            component.skipRender = true
+            return
+          }
+          revision = latest.revision ?? 0
+          for (const key of Object.keys(errors)) delete errors[key]
+          Object.assign(errors, latest.errors, validation)
+        }
+        component.skipRender = !!action && modes.renderless.includes(action) && !validation
       } else {
         await app.runWithContext(lifecycle.init.run)
       }
-      await app.runWithContext(lifecycle.rendering.run)
+      if (!component.skipRender) await app.runWithContext(lifecycle.rendering.run)
 
       const renderedClientState = readClientState()
       for (const key of Object.keys(draft)) delete draft[key]
       Object.assign(draft, JSON.parse(renderedClientState))
       component.clientState = renderedClientState
       const snapshot = {
+        revision: resume ? revision + 1 : 0,
+        parallel: modes.parallel,
         values: JSON.stringify(scope.readers.map(read => read())),
         actions: Object.keys(handlers),
         clientKeys,
@@ -154,7 +181,10 @@ export function useServerActions(deferChanges = false) {
 
       event.res.headers.set('cache-control', 'no-store')
       if (resume) {
-        resume.next = { snapshot, clientState: renderedClientState, draftChanges, clientCalls: calls, events: lifecycle.events, validationFailed }
+        resume.next = {
+          skipRender: component.skipRender, refCalls, snapshot, clientState: renderedClientState, draftChanges,
+          clientCalls: calls, events: lifecycle.events, validationFailed: !!validation,
+        }
       } else if (snapshot.actions.length || snapshot.liveKeys.length) {
         await useSnapshotStorage().create(id, { route, snapshot })
       }

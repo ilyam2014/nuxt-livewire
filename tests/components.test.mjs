@@ -115,3 +115,36 @@ test('multipart uploads run server validation and clear submitted files after su
   await form.call('submitFiles')
   form.assertHasErrors('attachments')
 })
+
+test('renderless actions persist state and events without running rendering hooks', async () => {
+  const page = await mount('page_actions', { url: '/actions' })
+  const before = page.html
+  await page.call('track')
+  page.assertRenderless().assertState('renders', 1).assertState('clicks', 1).assertDispatched('tracked', 1)
+  assert.equal(page.html, before)
+  await page.set('note', 'later').call('logView')
+  page.assertRenderless().assertDispatched('viewed').assertState('note', '')
+  await page.call('initialize', 2)
+  page.assertSee('Clicks: 1').assertState('renders', 2).assertState('note', 'later')
+})
+
+test('parallel actions merge independent changes before rendering and reject competing writes', async () => {
+  const page = await mount('page_actions', { url: '/actions' })
+  await Promise.all([page.call('save'), page.call('preview')])
+  page.assertState('saves', 1).assertState('previews', 1).assertSee('Saves: 1 · Previews: 1')
+  const results = await Promise.allSettled([page.call('save'), page.call('save')])
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1)
+  assert.match(String(results.find(r => r.status === 'rejected')?.reason), /HTTP 409/)
+  await page.call('initialize', 1)
+  page.assertState('saves', 2)
+})
+
+test('delayed children only render their placeholders on the server', async () => {
+  const page = await mount('page_loading', { url: '/loading' })
+  for (const step of ['mount', 'refresh']) {
+    if (step === 'refresh') await page.call(step)
+    page.assertSee('Waiting for visibility').assertSee('Loading summary')
+      .assertDontSee('Count:').assertDontSee('Deferred card 1').assertDontSee('Lazy card')
+    assert.doesNotMatch(page.html, /data-server-component="LoadCard"/)
+  }
+})

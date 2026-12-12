@@ -90,3 +90,31 @@ test('observers survive patches, use current arguments and release timers on rem
   assert.equal(disconnected, 1)
   assert.equal(tick, undefined)
 })
+
+test('action options compile to metadata without shadowing a local action helper', () => {
+  const result = compile('const record = action(async () => {}, { render: false, parallel: true })', '<div />')
+  assert.match(result, /const record = async \(\) => \{\}/)
+  assert.match(result, /"parallel":\["record"\],"renderless":\["record"\]/)
+  assert.throws(() => compile('const a = action(() => {}, { parallel: foo })', '<div />'), /Invalid option/)
+  assert.equal(compile('function action() {} const a = action()', '<div />'), undefined)
+  assert.match(compile('function load() {}', '<div v-init="load(1)" />'), /\["load"\]: load/)
+  for (const directive of ['v-init', 'v-init.once="load"', 'v-ignore.bad', 'v-offline.attr', 'v-confirm']) {
+    assert.throws(() => compile('function load() {}', `<button ${directive} @click="load" />`), /invalid/)
+  }
+})
+
+test('loading modes only transform registered server components and validate their fallback', () => {
+  const plugin = serverEventPlugin(new Map([['Card', 'Card.server.vue']]), () => new Map(),
+    new Map([['LivewireLoad', 'LivewireLoad.vue']]), () => false)
+  const transform = (template, file = 'Parent.vue') => plugin.transform(`<template>${template}</template>`, file)?.code
+  for (const file of ['Parent.vue', 'Parent.server.vue']) {
+    for (const marker of ['lazy', 'defer', 'v-lazy', 'v-defer']) {
+      const result = transform(`<Card ${marker}><template #fallback>Wait</template></Card>`, file)
+      assert.match(result, /<LivewireLoad livewire-name="Card" livewire-mode="(lazy|defer)">/)
+      assert.match(result, /<\/LivewireLoad>/)
+    }
+    assert.throws(() => transform('<Card lazy defer />', file), /choose one loading mode/)
+    assert.throws(() => transform('<Card lazy><span>default</span></Card>', file), /#fallback/)
+  }
+  assert.equal(transform('<div><Other lazy /><img loading="lazy"></div>'), undefined)
+})

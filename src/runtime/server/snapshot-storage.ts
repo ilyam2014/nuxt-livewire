@@ -32,8 +32,9 @@ interface StoredInstance extends Instance {
 
 export interface SnapshotStorage {
   create(id: string, instance: Instance): Promise<void>
-  /** Run at most one action for an instance. Return undefined for a missing or expired snapshot. */
-  update<T extends { snapshot: Snapshot }>(id: string, action: (current: Instance) => Promise<T>): Promise<T | 'busy' | undefined>
+  /** Parallel handlers read first and explicitly acquire the latest snapshot before rendering. */
+  update<T extends { snapshot: Snapshot }>(id: string, action: (current: Instance,
+    acquire: () => Promise<Snapshot | undefined>) => Promise<T>, parallel?: boolean): Promise<T | 'busy' | undefined>
 }
 
 interface Lock {
@@ -52,23 +53,33 @@ function storage(backend: Backend, ttl: number, pending: Set<string>): SnapshotS
   const withExpiry = (value: Instance) => ({ ...value, expiresAt: Date.now() + ttl * 1000 })
   return {
     create: (id, value) => backend.write(id, withExpiry(value)),
-    async update(id, action) {
-      if (pending.has(id)) return 'busy'
-      pending.add(id)
+    async update(id, action, parallel = false) {
+      let held = false
       let lock: Lock | undefined
+      async function acquire() {
+        if (held) throw new Error('Snapshot lock already acquired')
+        const deadline = Date.now() + 5000
+        do {
+          if (!pending.has(id)) {
+            pending.add(id)
+            held = true
+            if (!backend.lock || (lock = await backend.lock(id))) break
+            pending.delete(id)
+            held = false
+          }
+          if (!parallel || Date.now() >= deadline) return
+          await new Promise(resolve => setTimeout(resolve, 10))
+        } while (true)
+        const latest = await backend.read(id)
+        if (latest && latest.expiresAt > Date.now()) return latest
+        if (latest && !lock) await backend.remove(id)
+      }
       try {
-        if (backend.lock) {
-          lock = await backend.lock(id)
-          if (!lock) return 'busy'
-        }
-        const current = await backend.read(id)
-        if (!current) return
-        if (current.expiresAt <= Date.now()) {
-          // Drivers without native TTL need lazy cleanup. Redis already expires its own keys.
-          if (!lock) await backend.remove(id)
-          return
-        }
-        const result = await action(current)
+        const current = parallel ? await backend.read(id) : await acquire()
+        if (!parallel && !held) return 'busy'
+        if (!current || current.expiresAt <= Date.now()) return
+        const result = await action(current, async () => (await acquire())?.snapshot)
+        if (!held) return 'busy'
         const next = withExpiry({ route: current.route, snapshot: result.snapshot })
         if (lock) {
           if (!await lock.commit(next)) return 'busy'
@@ -77,7 +88,7 @@ function storage(backend: Backend, ttl: number, pending: Set<string>): SnapshotS
         }
         return result
       } finally {
-        pending.delete(id)
+        if (held) pending.delete(id)
         await lock?.release()
       }
     },

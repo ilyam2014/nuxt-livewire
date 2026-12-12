@@ -6,6 +6,7 @@ export function state<T>(initialValue: T) {
   const restored = scope?.initial[scope.readers.length] as T | undefined
   const value = ref(restored === undefined ? initialValue : restored)
 
+  scope?.writers.push(next => { value.value = next as T })
   scope?.readers.push(() => value.value)
   return value
 }

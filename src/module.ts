@@ -1,6 +1,6 @@
 import { isBuiltin } from 'node:module'
 import { dirname, isAbsolute, relative, resolve as resolvePath, sep } from 'node:path'
-import { addImports, addPlugin, addServerHandler, addTypeTemplate, addVitePlugin, createResolver, defineNuxtModule, resolveAlias } from '@nuxt/kit'
+import { addComponent, addImports, addPlugin, addServerHandler, addTypeTemplate, addVitePlugin, createResolver, defineNuxtModule, resolveAlias } from '@nuxt/kit'
 import { manifestId, serverEventPlugin } from './server-event-transform.ts'
 import { lifecycleNames } from './component-script.ts'
 import { snapshotDefaults, validateSnapshotOptions } from './runtime/server/snapshot-storage.ts'
@@ -18,6 +18,7 @@ export default defineNuxtModule<ModuleOptions>({
     const { resolve } = createResolver(import.meta.url)
     const runtimeDir = resolve('../src/runtime')
 
+    addComponent({ name: 'LivewireLoad', filePath: resolve(runtimeDir, 'LivewireLoad.vue') })
     addImports([
       { name: 'state', from: resolve(runtimeDir, 'composables/state') },
       { name: 'urlState', from: resolve(runtimeDir, 'composables/url-state') },
@@ -91,10 +92,12 @@ export default defineNuxtModule<ModuleOptions>({
         `import type { validate } from ${JSON.stringify(resolve(runtimeDir, 'server/validation'))}`,
         `import type { createLifecycle } from ${JSON.stringify(resolve(runtimeDir, 'server/lifecycle'))}`,
         ...lifecycleNames.map(name => `declare global { const ${name}: ReturnType<typeof createLifecycle>['api']['${name}'] }`),
+        'declare global { function action<T extends (...args: any[]) => unknown>(handler: T, options?: { render?: boolean; parallel?: boolean }): T }',
+        'declare global { const $refs: Record<string, any> }',
         'declare global { const $state: Record<string, any> }',
         'declare global { const $request: Readonly<RequestState>; const $errors: Readonly<ValidationErrors>; const $validate: typeof validate }',
         'declare global { function js<Args extends unknown[]>(callback: (...args: Args) => unknown, ...args: Args): void }',
-        'declare module "vue" { interface ComponentCustomProperties { $state: Record<string, any>; $request: Readonly<RequestState>; $errors: Readonly<ValidationErrors> } }',
+        'declare module "vue" { interface ComponentCustomProperties { $refs: Record<string, any>; $state: Record<string, any>; $request: Readonly<RequestState>; $errors: Readonly<ValidationErrors> } }',
         '',
       ].join('\n'),
     })

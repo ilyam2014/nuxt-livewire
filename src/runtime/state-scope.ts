@@ -1,7 +1,8 @@
 import { getCurrentInstance, type ComponentInternalInstance } from 'vue'
 
-interface StateScope {
+export interface StateScope {
   initial: unknown[]
+  writers: Array<(value: unknown) => void>
   readers: Array<() => unknown>
   query: URLSearchParams
 }

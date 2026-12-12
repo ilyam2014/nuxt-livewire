@@ -25,7 +25,12 @@ export default defineHandler(async (event) => {
 
   const base = useRuntimeConfig().app.baseURL
   const baseURL = base.startsWith('/') ? base.replace(/\/$/, '') : ''
-  const result = await useSnapshotStorage().update(id, async ({ route, snapshot }) => {
+  const parallel = body?.parallel === true
+  const result = await useSnapshotStorage().update(id, async ({ route, snapshot }, acquire) => {
+    const allowedParallel = action !== null && !!snapshot.parallel?.includes(action)
+    if (parallel !== allowedParallel || (parallel && (files.size || Object.keys(changes).length))) {
+      throw createError({ status: 400 })
+    }
     if (action === null ? !snapshot.liveKeys.length : !snapshot.actions.includes(action)) throw createError({ status: 404 })
     const allowedKeys = action === null ? snapshot.liveKeys : snapshot.clientKeys
     if (Object.keys(changes).some(key => !allowedKeys.includes(key))) throw createError({ status: 400 })
@@ -35,25 +40,28 @@ export default defineHandler(async (event) => {
 
     const render: ActionRender = {
       inspect: getInspector(event.context),
-      id, action, background: body?.background === true, route, previous: snapshot,
+      acquire: parallel ? acquire : undefined,
+      id, action, background: parallel || body?.background === true, route, previous: snapshot,
       changes: changes as Record<string, unknown>, args, files,
     }
     const response = await serverFetch(baseURL + route, { headers }, {
       nuxt: { '~internal': true },
       [actionRenderKey]: render,
     })
+    if (render.conflict) throw createError({ status: 409 })
     if (!response.ok) throw createError({ status: response.status })
 
     const { html } = await response.json() as { html?: unknown }
     if (typeof html !== 'string' || !render.next) throw createError({ status: 502 })
-    return { ...render.next, html, cookies: response.headers.getSetCookie() }
-  })
+    return { ...render.next, html: render.next.skipRender ? undefined : html, cookies: response.headers.getSetCookie() }
+  }, parallel)
 
   if (!result) throw createError({ status: 404 })
   if (result === 'busy') throw createError({ status: 409 })
   for (const cookie of result.cookies) event.res.headers.append('set-cookie', cookie)
   if (result.validationFailed) event.res.status = 422
   return {
+    revision: result.snapshot.revision, refCalls: result.refCalls,
     html: result.html, clientState: JSON.parse(result.clientState), errors: result.snapshot.errors,
     draftChanges: result.draftChanges, clientCalls: result.clientCalls, events: result.events,
   }
