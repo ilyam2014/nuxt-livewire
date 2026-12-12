@@ -96,6 +96,9 @@ summary.assertState('received', 1).assertSee('Привет')
 | `await dispatch(name, ...args)` | Вызывает обработчики входящего события текущего экземпляра. |
 | `get(path)`, `assertState(path, expected)` | Читают и проверяют подтверждённое серверное состояние. |
 | `assertSee(text)`, `assertDontSee(text)` | Проверяют текст серверного HTML с декодированными сущностями и нормализованными пробелами. |
+| [`await callInIsland(name, action, ...args)`](islands.md) | Вызывает экшн в именованном фрагменте. Для проверки доступны HTML фрагмента и общее состояние компонента. |
+| `assertIsland(name)` | Проверяет имя острова в ответе. Свойство `component.island` содержит это имя только при частичном рендере. |
+| `assertStreamed(name, chunks?)` | Проверяет отправку в канал и при указании массива сравнивает строки в порядке отправки. В `component.streams` доступны все фрагменты последнего вызова с полями `name`, `content`, `replace`. |
 | `assertRedirect(url?)` | Проверяет переход. В `component.redirect` доступны `url`, `replace` и `external`. |
 | `assertFileDownloaded(name, content?, type?)` | Сравнивает имя, содержимое и MIME-тип. В `component.download.bytes` доступен `Buffer`. |
 | `assertRenderless()` | Проверяет отсутствие HTML в последнем ответе. `html` и `text` сохраняют предыдущую разметку. |

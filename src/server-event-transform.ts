@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { camelize, capitalize } from 'vue'
 import { MagicString, parse, type SFCTemplateBlock } from 'vue/compiler-sfc'
+import { streamName } from './runtime/action-stream.ts'
 import { analyzeComponentScript } from './component-script.ts'
 import { automaticAction, bindingNames, compileChildTemplate, compileEventTemplate, compileListTemplate, modelStatePath } from './event-template.ts'
 
@@ -33,6 +34,40 @@ function hasDirective(node: TemplateNode, ...names: string[]) {
 
 function hasNativeRows(node: TemplateNode): boolean {
   return !('tag' in node) || (!hasDirective(node, 'ignore') && (node.tagType === 0 || node.tagType === 3) && node.children.every(hasNativeRows))
+}
+
+// A partial render runs without its ancestors. Only project islands that have
+// a stable address and don't depend on a surrounding slot, loop or condition.
+function collectIslands(roots: TemplateNodes, source: string, id: string, output: MagicString) {
+  const islands = new Map<string, ElementNode>()
+  if (!source.includes('v-island')) return islands
+
+  function visit(nodes: TemplateNodes, allowed: boolean) {
+    for (const node of nodes) {
+      if (!('tag' in node)) continue
+      const directive = node.props.find(prop => prop.type === 7 && prop.name === 'island')
+      if (directive?.type === 7) {
+        const expression = directive.exp?.type === 4 ? directive.exp.content.trim() : ''
+        const name = /^(['"]?)([\w.-]+)\1$/.exec(expression)?.[2]
+        if (!allowed || node.tag !== 'template' || node.props.length !== 1 || directive.arg ||
+          directive.modifiers.length || !name || node.isSelfClosing) {
+          throw new Error(`${id}: invalid ${directive.loc.source}. Use a named <template v-island> inside an unconditional HTML container.`)
+        }
+        if (islands.has(name)) throw new Error(`${id}: duplicate v-island "${name}"`)
+        islands.set(name, node)
+        const start = node.loc.start.offset
+        const end = node.loc.end.offset
+        output.overwrite(start, source.indexOf('>', directive.loc.end.offset) + 1,
+          `<div style="display: contents" data-livewire-island="${name}" :data-livewire-owner="__serverActions.id">`)
+        output.overwrite(source.lastIndexOf('</template', end - 1), end, '</div>')
+      }
+      const container = !directive && node.tagType === 0 && node.ns === 0 && node.tag !== 'template' &&
+        !hasDirective(node, 'if', 'else-if', 'else', 'for', 'ignore', 'html', 'text')
+      visit(node.children, container && (allowed || nodes === roots))
+    }
+  }
+  visit(roots, false)
+  return islands
 }
 
 function conditionalBranches(first: TemplateNode, nodes: TemplateNodes, index: number) {
@@ -143,7 +178,7 @@ export function serverEventPlugin(
       if (![...components.values(), ...getServerPages().values()].includes(file)) return
       this.addWatchFile(file)
       return processComponent(await readFile(file, 'utf8'), file, clientComponents, isServerImport, components)?.client ??
-        'export default () => ({ bindings: {}, renders: [], lists: [], children: [], scripts: [] })'
+        'export default () => ({ actions: [], bindings: {}, renders: [], lists: [], children: [], scripts: [] })'
     },
     transform(source: string, id: string): { code: string, map: ReturnType<MagicString['generateMap']> } | undefined {
       if (!id.endsWith('.vue')) return
@@ -171,6 +206,7 @@ function processComponent(
 
   const lang = script.lang
   const output = new MagicString(source)
+  const islands = collectIslands(roots, source, id, output)
   const analysis = analyzeComponentScript(script.content, lang, specifier => isServerImport(specifier, id))
   const autoComponents = new Map([...registeredComponents].filter(([name]) => !analysis.hasBinding(name)))
   const components = new Map([...autoComponents, ...analysis.componentImports].filter(([, path]) => !path.endsWith('.server.vue')))
@@ -187,6 +223,7 @@ function processComponent(
   const uploads = new Set<string>()
   let refresh = false
   let ignored = 0
+  let hasStream = false
   let hasRef = false
   const textBindings: Array<{ start: number, end: number, key: string, path: string }> = []
 
@@ -350,7 +387,7 @@ function processComponent(
       }
 
       let freezeChildren = frozen
-      if (node.tagType !== 0 && hasDirective(node, 'intersect', 'poll', 'init', 'confirm', 'offline', 'ignore')) {
+      if (node.tagType !== 0 && hasDirective(node, 'intersect', 'poll', 'init', 'confirm', 'offline', 'ignore', 'stream')) {
         throw new Error(`${id}: Livewire directives require a native element`)
       }
       if (node.tagType === 1) {
@@ -391,6 +428,16 @@ function processComponent(
           if (prop.type !== 7) continue
           const mods = prop.modifiers.map(item => item.content)
           const invalid = () => new Error(`${id}: invalid ${prop.loc.source}`)
+          if (prop.name === 'stream') {
+            const name = prop.exp?.type === 4 ? prop.exp.content.trim() : ''
+            if (prop.arg || !streamName.test(name) || mods.some(mod => mod !== 'replace') ||
+              node.children.length || hasDirective(node, 'html', 'text', 'model') ||
+              ['script', 'style', 'input', 'textarea', 'select'].includes(node.tag)) throw invalid()
+            hasStream = true
+            output.overwrite(prop.loc.start.offset, prop.loc.end.offset,
+              `data-livewire-stream="${name}"${mods.length ? ' data-livewire-stream-replace' : ''}`)
+            continue
+          }
           if (prop.name === 'ignore') {
             if (prop.arg || prop.exp || mods.some(mod => mod !== 'self')) throw invalid()
             const self = mods.includes('self')
@@ -524,7 +571,7 @@ function processComponent(
   }
 
   visit(roots)
-  if (!analysis.models.size && !analysis.hasSession && !ignored && !hasRef && !analysis.actionModes.size && !analysis.exposedActions.size && !renders.length &&
+  if (!islands.size && !analysis.models.size && !analysis.hasSession && !ignored && !hasStream && !hasRef && !analysis.actionModes.size && !analysis.exposedActions.size && !renders.length &&
       !fromTemplate.size && !listRegions.length && !children.length && !analysis.queryNames.size && !analysis.lifecycle.size) return
 
   const listOutput = output.clone()
@@ -576,13 +623,23 @@ function processComponent(
     parallel: [...analysis.actionModes].filter(([, options]) => options.parallel).map(([name]) => name),
     renderless: [...analysis.actionModes].filter(([, options]) => !options.render).map(([name]) => name),
   }
-  if (modes.renderless.length || modes.parallel.length) {
+  if (islands.size) {
+    // Reuse the transformed markup so event, list and child binding IDs match
+    // the initial page. Vue only evaluates expressions in the selected branch.
+    const branches = [...islands].map(([name, node]) => {
+      const body = output.slice(node.loc.start.offset, node.loc.end.offset)
+      return `<template v-else-if="__serverActions.fragment === '${name}'">${body}</template>`
+    })
+    const template = descriptor.template!.loc
+    output.prependLeft(template.start.offset, `<div v-if="__serverActions.skipRender" />${branches.join('')}<template v-else>`)
+    output.appendLeft(template.end.offset, '</template>')
+  } else if (modes.renderless.length || modes.parallel.length) {
     const template = descriptor.template!.loc
     output.prependLeft(template.start.offset, '<template v-if="!__serverActions.skipRender">')
     output.appendLeft(template.end.offset, '</template><div v-else />')
   }
   const fields = [...analysis.stateNames].map(name => `[${JSON.stringify(name)}]: ${name}.value`).join(', ')
-  output.appendLeft(script.loc.end.offset, `\nawait __serverActions.finish({ ${bindings.join(', ')} }, { ${publicState} }, ${JSON.stringify([...liveKeys])}, ${JSON.stringify(modes)})\n` +
+  output.appendLeft(script.loc.end.offset, `\nawait __serverActions.finish({ ${bindings.join(', ')} }, { ${publicState} }, ${JSON.stringify([...liveKeys])}, ${JSON.stringify(modes)}, ${JSON.stringify([...islands.keys()])})\n` +
     `__serverActions.inspect?.({ name: __serverActions.name, id: __serverActions.id, state: { ${fields} }, clientKeys: __serverActions.writableKeys, parallel: ${JSON.stringify(modes.parallel)} })\n`)
 
   return { server: { code: output.toString(), map: output.generateMap({ hires: true }) }, client: client.code }

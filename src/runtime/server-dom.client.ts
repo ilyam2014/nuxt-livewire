@@ -1,5 +1,18 @@
 export const listSelector = 'template[data-server-loop]'
 export const childSelector = '[data-server-child]'
+const fragmentRevisions = new WeakMap<Element, number>()
+
+export function islandName(element: Element, owner: string) {
+  const target = element.closest<HTMLElement>('[data-livewire-island]')
+  return target?.dataset.livewireOwner === owner ? target.dataset.livewireIsland : undefined
+}
+
+export function findIsland(root: ParentNode, owner: string, name: string) {
+  for (const target of root.querySelectorAll<HTMLElement>('[data-livewire-island]')) {
+    if (target.dataset.livewireIsland === name && target.dataset.livewireOwner === owner) return target
+  }
+}
+
 const managedLists = new WeakMap<Node, Node>()
 const managedChildren = new WeakSet<Element>()
 
@@ -22,11 +35,17 @@ export function manageChild(host: Element) {
   return () => managedChildren.delete(host)
 }
 
-export function patchServerDom(current: Element, next: Element, island = current.getAttribute('data-server-island')) {
+export function patchServerDom(current: Element, next: Element, revision: number, island = current.getAttribute('data-server-island')) {
+  // A slow full response must not undo a newer partial render, or vice versa.
+  if (current.hasAttribute('data-livewire-island')) {
+    if ((fragmentRevisions.get(current) ?? 0) >= revision) return
+    fragmentRevisions.set(current, revision)
+  }
   const ignore = current.getAttribute('data-livewire-ignore')
   if (ignore === 'all') return
   if (ignore !== 'self') patchAttributes(current, next)
-  if (managedChildren.has(current)) return
+  // A stream owns its text across renders of the same target.
+  if (managedChildren.has(current) || next.hasAttribute('data-livewire-stream')) return
 
   const children = [...next.childNodes]
   let cursor = current.firstChild
@@ -58,7 +77,7 @@ export function patchServerDom(current: Element, next: Element, island = current
       if (cursor instanceof Element && incoming instanceof Element) {
         // A nested island with the same input has its own server snapshot and local draft.
         const nestedIsland = cursor.getAttribute('data-server-island')
-        if (!nestedIsland || nestedIsland === island) patchServerDom(cursor, incoming, island)
+        if (!nestedIsland || nestedIsland === island) patchServerDom(cursor, incoming, revision, island)
       }
       else if (cursor.nodeValue !== incoming.nodeValue) cursor.nodeValue = incoming.nodeValue
       cursor = cursor.nextSibling
@@ -106,8 +125,12 @@ function moveBefore(parent: Element, start: Node, end: Node | undefined, anchor:
 
 function nodeKey(node: Node) {
   if (!(node instanceof Element)) return null
+  const fragment = node.getAttribute('data-livewire-island')
+  if (fragment !== null) return 'fragment:' + fragment
   const ignored = node.getAttribute('data-livewire-ignore')
   if (ignored) return 'ignore:' + node.getAttribute('data-livewire-ignore-id') + ':' + (node.getAttribute('data-server-event-key') ?? '')
+  const stream = node.getAttribute('data-livewire-stream')
+  if (stream) return `stream:${stream}:${node.getAttribute('data-server-event-key') ?? node.id}`
   const child = node.getAttribute('data-server-child')
   if (child !== null) return `child:${child}:${node.getAttribute('data-server-child-key') ?? ''}`
   const start = node.getAttribute('data-server-loop')

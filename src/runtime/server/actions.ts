@@ -20,12 +20,13 @@ type ClientState = Record<string, { value: unknown }>
 
 export function useServerActions(deferChanges = false, models: Record<string, string> = {}) {
   const lifecycle = createLifecycle()
-  const { effects, api: effectApi } = createActionEffects()
-  const api = { ...lifecycle.api, ...effectApi }
   const app = useNuxtApp()
   const event = useRequestEvent(app)
   const instance = getCurrentInstance()
   const island = app.ssrContext?.islandContext
+  const route = event ? event.url.pathname + event.url.search : ''
+  const request = event?.context[actionRenderKey] as ActionRender | undefined
+  const resume = request?.route === route ? request : undefined
   const draft = Object.create(null) as Record<string, unknown>
   const errors = Object.create(null) as ValidationErrors
   const refCalls: RefCall[] = []
@@ -33,12 +34,17 @@ export function useServerActions(deferChanges = false, models: Record<string, st
     if (clientCalls) refCalls.push({ ref, action, args: JSON.parse(JSON.stringify(args)) })
   })
   let clientCalls: ClientCall[] | undefined
+  const { effects, api: effectApi } = createActionEffects(chunk => {
+    if (!clientCalls || !resume) throw new Error('Call stream() from a server action')
+    resume.send(chunk)
+  })
+  const api = { ...lifecycle.api, ...effectApi }
   function queueClientCall(index: number, ...args: unknown[]) {
     clientCalls?.push({ index, args: JSON.parse(JSON.stringify(args)) as unknown[] })
   }
   if (!event || !instance || !island || !event.url.pathname.startsWith('/__nuxt_island/')) {
     return {
-      modelNames: undefined, bindModel() {},
+      fragment: undefined, modelNames: undefined, bindModel() {},
       lockedNames: undefined, hasSession: undefined, writableKeys: [], async restoreSession() {},
       refs, skipRender: false, parallelNames: undefined,
       id: undefined, name: undefined, island: undefined, clientState: undefined, validationErrors: undefined, queryState: undefined,
@@ -52,9 +58,6 @@ export function useServerActions(deferChanges = false, models: Record<string, st
     }
   }
 
-  const route = event.url.pathname + event.url.search
-  const request = event.context[actionRenderKey] as ActionRender | undefined
-  const resume = request?.route === route ? request : undefined
   Object.assign(errors, resume?.previous.errors)
   const id = resume?.id ?? crypto.randomUUID()
   const initial = resume ? JSON.parse(resume.previous.values) as unknown[] : []
@@ -71,6 +74,7 @@ export function useServerActions(deferChanges = false, models: Record<string, st
   const query = Object.create(null) as Record<string, QueryBinding>
 
   const component = {
+    fragment: resume?.island,
     writableKeys: [] as string[],
     modelNames: Object.keys(models).length ? JSON.stringify(models) : undefined,
     bindModel(name: string, value: { value: unknown }) {
@@ -131,7 +135,8 @@ export function useServerActions(deferChanges = false, models: Record<string, st
       return value
     },
     async finish(handlers: Record<string, (...args: unknown[]) => unknown>, clientState: ClientState, liveKeys: string[] = [],
-      modes: { parallel: string[], renderless: string[] } = { parallel: [], renderless: [] }) {
+      modes: { parallel: string[], renderless: string[] } = { parallel: [], renderless: [] }, islands: string[] = []) {
+      if (resume?.island && !islands.includes(resume.island)) throw createError({ status: 400 })
       // A model change updates the existing child, while a different non-model
       // prop still identifies a new island. Keep the actual fetch route private.
       if (component.modelNames && island.props?.['data-livewire-models']) {
@@ -234,6 +239,7 @@ export function useServerActions(deferChanges = false, models: Record<string, st
         parallel: modes.parallel,
         values: JSON.stringify(scope.readers.map(read => read())),
         actions: Object.keys(handlers),
+        islands: islands.length ? islands : undefined,
         clientKeys,
         liveKeys,
         uploadKeys: [...uploadKeys],

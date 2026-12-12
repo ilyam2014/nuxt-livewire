@@ -13,6 +13,8 @@
 - [Серверные хуки](docs/lifecycle.md) управляют инициализацией и обновлением состояния. [`dispatch()` и `on()`](docs/actions.md) связывают серверные компоненты на странице.
 - [`action()`](docs/actions.md) настраивает параллельный запуск и пропуск рендера. [`$refs`](docs/nesting.md) вызывает экшны дочерних серверных компонентов.
 - [`defineModel()`](docs/nesting.md) связывает дочерний серверный компонент с родителем через `v-model` и `v-model.live`.
+- [`v-island`](docs/islands.md) обновляет выбранный фрагмент серверного шаблона и пропускает рендер соседних блоков.
+- [`stream()` и `v-stream`](docs/actions.md#потоковая-передача) выводят текст по частям во время выполнения экшна.
 - [`redirect()` и `download()`](docs/actions.md) позволяют перейти на другую страницу или скачать файл после серверного экшна.
 - [`v-init`, `v-confirm`, `v-offline` и `v-ignore`](docs/directives.md) управляют запуском при монтировании, подтверждением, отображением без сети и сохранением DOM.
 - [`v-intersect` и `v-poll`](docs/directives.md) вызывают экшны при появлении элемента в окне браузера и по таймеру.
@@ -35,6 +37,8 @@ An experimental Nuxt 5 module for interactive `.server.vue` components and pages
 - Server hooks handle initialization and state updates. `dispatch()` and `on()` connect server components on the same page.
 - `action()` supports parallel execution and skipping renders. `$refs` calls actions on child server components.
 - `defineModel()` supports two-way bindings between server components with `v-model` and `v-model.live`.
+- `v-island` renders only the selected server template fragment and keeps neighboring DOM nodes in place.
+- `stream()` sends text chunks to `v-stream` during an action. Use `v-stream.replace` for progress updates.
 - Use `redirect()` to navigate or `download()` to send a file after a successful action.
 - `v-init`, `v-confirm`, `v-offline` and `v-ignore` handle initialization, confirmation, offline UI and DOM preservation.
 - `v-intersect` and `v-poll` trigger actions on viewport changes and at regular intervals.

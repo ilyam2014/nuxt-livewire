@@ -121,7 +121,7 @@ test('loading modes only transform registered server components and validate the
 
 test('redirect and download options reject unsupported URLs, file paths and excessive payloads', async () => {
   const { createActionEffects } = await import('../src/runtime/server/effects.ts')
-  const { api, effects } = createActionEffects()
+  const { api, effects } = createActionEffects(() => {})
   for (const url of ['//example.org', '/\\example.org', '/\n/example.org', 'https://example.org', 'javascript:alert(1)']) {
     assert.throws(() => api.redirect(url), /application path/)
   }
@@ -153,4 +153,93 @@ test('only two-way bindings are excluded from island identity', async () => {
   assert.deepEqual(stableIslandProps({ ...props, 'model-value': 4 }, models), original)
   assert.notDeepEqual(stableIslandProps({ ...props, title: 'Pen' }, models), original)
   assert.deepEqual(stableIslandProps(props, {}), Object.entries(props))
+})
+
+test('v-stream uses static channel names on empty elements and respects local stream functions', () => {
+  const script = "function send() { stream('answer', 'Hello') }"
+  const code = compile(script, '<section><button @click="send"/><pre v-stream="answer"/><span v-stream.replace="step-1"/></section>')
+  assert.match(code, /const \{ stream \} = __serverActions.api/)
+  assert.match(code, /data-livewire-stream="answer"/)
+  assert.match(code, /data-livewire-stream="step-1" data-livewire-stream-replace/)
+  assert.doesNotMatch(compile('function stream() {}', '<button @click="stream" />'), /const \{ stream \}/)
+  for (const template of ['<div v-stream/>', '<div v-stream="a + b"/>', '<div v-stream.bad="name"/>',
+    '<Thing v-stream="name"/>', '<div v-stream="name"><b/></div>']) {
+    assert.throws(() => compile(script, template), /invalid|native element/)
+  }
+})
+
+test('stream frames survive split UTF-8 bytes and line breaks and require a terminal result', async () => {
+  const { readActionResponse, streamMediaType } = await import('../src/runtime/action-stream.ts')
+  const chunk = { name: 'answer', content: 'Привет 🌍\nnext', replace: false }
+  const line = JSON.stringify({ type: 'chunk', chunk }) + '\n'
+  const result = JSON.stringify({ type: 'result', status: 422, data: { errors: {} } }) + '\n'
+  const response = text => new Response(new ReadableStream({
+    start(controller) {
+      for (const byte of new TextEncoder().encode(text)) controller.enqueue(Uint8Array.of(byte))
+      controller.close()
+    },
+  }), { headers: { 'content-type': streamMediaType } })
+  const received = []
+  const final = await readActionResponse(response(line + line + result), data => received.push(data))
+  assert.deepEqual(received, [chunk, chunk])
+  assert.equal(final.status, 422)
+  assert.deepEqual(final.data, { errors: {} })
+  await assert.rejects(readActionResponse(response(line), () => {}), /Incomplete/)
+  await assert.rejects(readActionResponse(response(result + line), () => {}), /Unexpected/)
+})
+
+test('a late conflict terminates the stream without exposing the error, early failures retain HTTP handling', async () => {
+  const { runStreamableAction } = await import('../src/runtime/server/stream.ts')
+  const { readActionResponse } = await import('../src/runtime/action-stream.ts')
+  const { createActionEffects } = await import('../src/runtime/server/effects.ts')
+  const conflict = Object.assign(new Error('private error'), { status: 409 })
+  await assert.rejects(runStreamableAction(async () => { throw conflict }), conflict)
+  const response = await runStreamableAction(async send => {
+    const { api } = createActionEffects(send)
+    assert.throws(() => api.stream('bad channel', 'x'), /channel name/)
+    api.stream('answer', 'partial')
+    throw conflict
+  })
+  const chunks = []
+  const final = await readActionResponse(response, chunk => chunks.push(chunk.content))
+  assert.deepEqual(chunks, ['partial'])
+  assert.deepEqual(final, { type: 'error', status: 409 })
+})
+
+test('disconnecting the stream does not interrupt the action or its cleanup', async () => {
+  const { runStreamableAction } = await import('../src/runtime/server/stream.ts')
+  const resume = Promise.withResolvers()
+  const finished = Promise.withResolvers()
+  const response = await runStreamableAction(async send => {
+    const chunk = { name: 'answer', content: 'part', replace: false }
+    send(chunk)
+    await resume.promise
+    try {
+      send(chunk)
+      finished.resolve()
+    } catch (error) {
+      finished.reject(error)
+    }
+    return { status: 200, cookies: [], data: {} }
+  })
+  await response.body.cancel()
+  resume.resolve()
+  await finished.promise
+})
+
+test('v-island generates independent branches with stable event IDs and rejects ambiguous targets', () => {
+  const view = body => compile('function reload() {}', '<main>' + body + '</main>')
+  const card = '<template v-island="stats"><button @click="reload">Stats</button></template>'
+  const generated = view(card + `<template v-island="'users'">Users</template>`)
+  assert.match(generated, /__serverActions.fragment === 'stats'/)
+  assert.match(generated, /__serverActions.fragment === 'users'/)
+  assert.equal(generated.match(/data-server-events="0"/g).length, 2)
+  assert.equal(generated.match(/data-livewire-island="stats"/g).length, 2)
+  assert.throws(() => view(card + card), /duplicate v-island/)
+  for (const bad of ['<div v-island="name"/>', '<template v-island></template>',
+    '<template v-island="getName()"></template>', '<template v-island.live="stats"></template>',
+    '<template v-island="outer">' + card + '</template>', '<section v-if="ok">' + card + '</section>',
+    '<section v-for="row in rows">' + card + '</section>']) {
+    assert.throws(() => view(bad), /invalid .*v-island/)
+  }
 })

@@ -15,7 +15,7 @@ interface Binding {
 
 const vueAutoImports = new Set(['computed', 'isRef', 'reactive', 'ref', 'shallowReactive', 'shallowRef', 'toRef', 'toRefs', 'unref'])
 const expressionGlobals = new Set(['Array', 'Boolean', 'Date', 'Intl', 'JSON', 'Math', 'Number', 'Object', 'String', 'undefined'])
-export const effectNames = ['redirect', 'download']
+export const effectNames = ['redirect', 'download', 'stream']
 export const lifecycleNames = ['onInit', 'onHydrate', 'onStateUpdating', 'onStateUpdated', 'onRendering', 'on', 'dispatch']
 
 export function analyzeComponentScript(source: string, lang: string | undefined, isServerImport: (specifier: string) => boolean) {
@@ -398,7 +398,7 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
       ...children,
       'export default function createHandlers($state: Record<string, unknown>, __dispatch: (action: string, args: unknown[]) => unknown, __serverState: Record<string, unknown>, $refs: Record<string, unknown>) {',
       ...refs, ...actions, ...declarations,
-      `return { bindings: { ${exposed.join(', ')} }, renders: [${renderNames.join(', ')}], lists: [${listNames.join(', ')}], children: [${childNames.join(', ')}], scripts: [${clientScripts.map(({ callback }) => callback.getText(file)).join(', ')}] }`,
+      `return { actions: ${JSON.stringify([...serverActions])}, bindings: { ${exposed.join(', ')} }, renders: [${renderNames.join(', ')}], lists: [${listNames.join(', ')}], children: [${childNames.join(', ')}], scripts: [${clientScripts.map(({ callback }) => callback.getText(file)).join(', ')}] }`,
       '}',
     ].join('\n')
     return { publicState, serverActions, directState: stateRefs, code: ts.transpileModule(code, {

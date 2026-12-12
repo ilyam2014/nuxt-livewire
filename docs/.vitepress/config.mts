@@ -28,6 +28,7 @@ export default defineConfig({
           { text: 'Формы', link: '/forms' },
           { text: 'Загрузка файлов', link: '/uploads' },
           { text: 'Пагинация', link: '/pagination' },
+          { text: 'Частичный рендер', link: '/islands' },
           { text: 'Вложенные компоненты', link: '/nesting' },
           { text: 'Отложенная загрузка', link: '/nesting#отложенная-загрузка' },
           { text: 'Тестирование', link: '/testing' },

@@ -5,6 +5,7 @@ import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { parseFragment, type DefaultTreeAdapterMap } from 'parse5'
+import { readActionResponse, type StreamChunk } from './runtime/action-stream.js'
 import { encodeAction } from './runtime/encode-action.js'
 import { inspectKey, type Inspection } from './runtime/server/inspection.js'
 import type { ActionEffects } from './runtime/server/effects.js'
@@ -24,6 +25,8 @@ export interface MountOptions {
 }
 
 interface Result extends ActionEffects {
+  island?: string
+  streams: StreamChunk[]
   html: string
   revision: number
   rendered: boolean
@@ -81,11 +84,12 @@ export async function mountServerComponent(name: string, options: MountOptions =
       const split = pair.indexOf('=')
       if (split > 0) cookies.set(pair.slice(0, split), pair.slice(split + 1))
     }
-    const status = response.status
-    if (!response.ok && status !== 422) throw new Error(`${name}.${operation} failed with HTTP ${status}`)
-    const { html, redirect, download, revision = 0, errors = {}, events = [] } = await response.json() as Result
+    const streams: StreamChunk[] = []
+    const { status, data } = await readActionResponse(response, chunk => streams.push(chunk))
+    if (status !== 200 && status !== 422) throw new Error(`${name}.${operation} failed with HTTP ${status}`)
+    const { html, island, redirect, download, revision = 0, errors = {}, events = [] } = data as Result
     if (!init) assert.equal(typeof html, 'string', `Missing HTML for ${name}`)
-    return { redirect, download, html: html ?? '', revision, rendered: typeof html === 'string', status, inspection, errors, events }
+    return { island, streams, redirect, download, html: html ?? '', revision, rendered: typeof html === 'string', status, inspection, errors, events }
   }
   const props = serializeIslandProps(options.props)
   const context: Record<string, string> = options.url ? { url: options.url } : {}
@@ -132,6 +136,8 @@ export class ServerComponentTest {
     const file = this.result.download
     if (file) return { name: file.name, type: file.type, bytes: Buffer.from(file.base64, 'base64') }
   }
+  get island() { return this.result.island }
+  get streams() { return this.result.streams }
   get events() { return this.result.events }
   get text() { return textContent(parseFragment(this.html)).replace(/\s+/g, ' ').trim() }
 
@@ -174,7 +180,7 @@ export class ServerComponentTest {
     return Object.fromEntries(Object.entries(changes).filter(([key, value]) => !isDeepStrictEqual(value, this.snapshot.state[key])))
   }
 
-  private async request(action: string | null, args: unknown[], options: { livePath?: string, background?: boolean } = {}) {
+  private async request(action: string | null, args: unknown[], options: { livePath?: string, background?: boolean, island?: string } = {}) {
     const { livePath } = options
     const parallel = !!action && this.snapshot.parallel.includes(action)
     const background = parallel || !!options.background
@@ -189,7 +195,7 @@ export class ServerComponentTest {
       if (livePath) this.draft.delete(livePath)
       return this
     }
-    const payload = { id: this.snapshot.id, action, args, changes, background, parallel }
+    const payload = { id: this.snapshot.id, action, args, changes, background, parallel, island: options.island }
     const files = action !== null && !background ? new Map(this.files) : undefined
     const result = await this.send('/api/_server-action', { method: 'POST', ...encodeAction(payload, files) }, action ?? 'sync')
     if (result.rendered && result.revision > this.htmlRevision) {
@@ -213,6 +219,16 @@ export class ServerComponentTest {
     return this.request(action, args)
   }
 
+  /** Call an action in a named template island and inspect only its returned fragment. */
+  callInIsland(island: string, action: string, ...args: unknown[]) {
+    return this.request(action, args, { island })
+  }
+
+  assertIsland(island: string) {
+    assert.equal(this.result.island, island, `Expected ${this.name} to render island "${island}"`)
+    return this
+  }
+
   /** Send just this live field. Other edits and attachments stay staged. */
   sync(path: string, value: unknown) {
     this.set(path, value)
@@ -222,6 +238,13 @@ export class ServerComponentTest {
   /** Deliver an incoming event to this component's registered listeners. */
   dispatch(name: string, ...args: unknown[]) {
     return this.request(`@event:${name}`, args, { background: true })
+  }
+
+  assertStreamed(name: string, chunks?: string[]) {
+    const actual = this.streams.filter(chunk => chunk.name === name).map(chunk => chunk.content)
+    assert.ok(actual.length, `Expected ${this.name} to stream to "${name}"`)
+    if (chunks !== undefined) assert.deepEqual(actual, chunks)
+    return this
   }
 
   assertRedirect(url?: string) {

@@ -3,6 +3,7 @@ import { createError, readBody } from 'nuxt/server'
 interface ActionBody {
   id?: unknown
   action?: unknown
+  island?: unknown
   changes?: unknown
   args?: unknown
   background?: unknown

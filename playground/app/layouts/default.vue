@@ -12,6 +12,8 @@
           <NuxtLink to="/loading">Loading</NuxtLink>
           <NuxtLink to="/session">Session</NuxtLink>
           <NuxtLink to="/model">Model</NuxtLink>
+          <NuxtLink to="/stream">Streaming</NuxtLink>
+          <NuxtLink to="/islands">Islands</NuxtLink>
         </nav>
       </div>
     </header>

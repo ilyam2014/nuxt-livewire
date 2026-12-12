@@ -86,6 +86,11 @@ export default defineNuxtModule<ModuleOptions>({
         client.hot.send({ type: 'full-reload' })
       })
     })
+    nuxt.hook('prepare:types', ({ tsConfig }) => {
+      tsConfig.vueCompilerOptions ||= {}
+      tsConfig.vueCompilerOptions.plugins ||= []
+      tsConfig.vueCompilerOptions.plugins.push(resolve(runtimeDir, 'directives-volar.cjs'))
+    })
     addTypeTemplate({
       filename: 'types/server-action-state.d.ts',
       getContents: () => [

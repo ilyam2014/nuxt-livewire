@@ -6,6 +6,7 @@ declare module '#server-action-clients' {
   type EventRender = (context: State, cache: unknown[]) => VNode
   type ChildRender = (context: State, cache: unknown[], props: undefined, setup: State) => VNode
   const clientModules: Record<string, (state: State, dispatch: Dispatch, serverState: State, refs: State) => {
+    actions: string[]
     bindings: State
     renders: EventRender[]
     lists: EventRender[]

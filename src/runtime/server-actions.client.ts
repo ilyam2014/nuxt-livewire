@@ -1,6 +1,7 @@
 import { defineNuxtPlugin, useRouter, useRuntimeConfig } from 'nuxt/app'
 import { computed, createStaticVNode, defineComponent, h, hydrate, isRef, patchProp, reactive, readonly, render as renderVue, shallowReactive, shallowReadonly, shallowRef, Suspense, toDisplayString, unref, watchEffect } from 'vue'
 import clientModules from '#server-action-clients'
+import { readActionResponse, type StreamChunk } from './action-stream.js'
 import { linkModels, modelSelector } from './component-model.client.js'
 import { componentRefs } from './component-refs.js'
 import { idleRequest, type ValidationErrors } from './action-state.js'
@@ -12,7 +13,7 @@ import { snapshotEventArguments } from './event-arguments.client.js'
 import { updateFormModel } from './form-model.client.js'
 import { collectLiveChanges, preserveLocalEdits, snapshotValue, type ModelPath } from './live-model.client.js'
 import { updateQueryParameters, type QueryBinding } from './query-state.js'
-import { childSelector, findListEnd, listSelector, manageChild, patchServerDom } from './server-dom.client.js'
+import { childSelector, findIsland, findListEnd, islandName, listSelector, manageChild, patchServerDom } from './server-dom.client.js'
 import { mountServerList } from './server-list.client.js'
 import { trackServerWrites } from './server-state.client.js'
 import { bindUpload } from './upload.client.js'
@@ -25,6 +26,17 @@ const defaultLiveDelay = 150
 type State = Record<string, unknown>
 type Client = ReturnType<(typeof clientModules)[string]>
 type PendingLiveUpdate = { key: string, path: ModelPath, timer: number }
+
+function renderChunk(root: HTMLElement, { name, content, replace }: StreamChunk) {
+  function write(target: HTMLElement) {
+    if (target.dataset.livewireStream !== name || target.closest(rootSelector) !== root) return
+    if (replace || target.hasAttribute('data-livewire-stream-replace')) target.textContent = content
+    else if (target.lastChild instanceof Text) target.lastChild.appendData(content)
+    else target.append(content)
+  }
+  write(root)
+  for (const target of root.querySelectorAll<HTMLElement>('[data-livewire-stream]')) write(target)
+}
 
 function saveDownload({ name, type, base64 }: Download) {
   const bytes = Uint8Array.from(atob(base64), char => char.charCodeAt(0))
@@ -45,8 +57,8 @@ function snapshotState(state: State) {
   return new Map(Object.entries(state).map(([key, value]) => [key, JSON.stringify(value)]))
 }
 
-function renderStateText(root: HTMLElement, state: State) {
-  for (const element of root.querySelectorAll<HTMLElement>('[data-client-text]')) {
+function renderStateText(root: HTMLElement, state: State, region = root) {
+  for (const element of region.querySelectorAll<HTMLElement>('[data-client-text]')) {
     if (element.closest(rootSelector) !== root) continue
 
     let value: unknown = state
@@ -96,6 +108,7 @@ function createInstance(root: HTMLElement, id: string, onWrite: (path: ModelPath
     parallel: new Set<string>(JSON.parse(root.dataset.serverParallel ?? '[]')),
     active: new Map<symbol, string | null>(),
     revision: 0, htmlRevision: 0,
+    islandBindings: new Map<string, { actions: State, serverState: State }>(),
     id, state, draft, locked, serverState, baseline, element, client: undefined as Client | undefined, pending: Promise.resolve(),
     request, requestView: shallowReadonly(request), errors, files,
     query: JSON.parse(root.dataset.serverQuery ?? '{}') as Record<string, QueryBinding>,
@@ -110,8 +123,9 @@ function clearLiveUpdates(instance: Instance) {
   instance.liveUpdates.clear()
 }
 
-function eventContext(scope: State, instance: Instance, bindings: State) {
-  const { state, serverState, requestView, errors } = instance
+function eventContext(scope: State, instance: Instance, bindings: State, island?: { actions: State, serverState: State }) {
+  const { state, requestView, errors } = instance
+  const serverState = island?.serverState ?? instance.serverState
   return new Proxy<State>(Object.create(null), {
     get(_target, key) {
       if (typeof key !== 'string') return
@@ -121,6 +135,7 @@ function eventContext(scope: State, instance: Instance, bindings: State) {
       if (key === '$errors') return errors.value
       if (Object.hasOwn(scope, key)) return scope[key]
       if (Object.hasOwn(state, key)) return serverState[key]
+      if (island && Object.hasOwn(island.actions, key)) return island.actions[key]
       if (Object.hasOwn(bindings, key)) return unref(bindings[key])
     },
     set(_target, key, value: unknown) {
@@ -204,13 +219,29 @@ export default defineNuxtPlugin((app) => {
     return dispatch(getInstance(child, child.dataset.serverState!), action, args)
   }
 
-  function scheduleLive(current: Instance, path: ModelPath, delay = defaultLiveDelay) {
+  function contextFor(element: Element, scope: State, instance: Instance, client: Client) {
+    const island = islandName(element, instance.id)
+    if (!island) return eventContext(scope, instance, client.bindings)
+    let bindings = instance.islandBindings.get(island)
+    if (!bindings) {
+      const actions = Object.fromEntries(client.actions.map(name =>
+        [name, (...args: unknown[]) => dispatch(instance, name, args, { island })]))
+      const serverState = trackServerWrites(instance.draft, path => {
+        if (!instance.locked.has(path[0])) scheduleLive(instance, path, 0, island)
+      })
+      bindings = { actions, serverState }
+      instance.islandBindings.set(island, bindings)
+    }
+    return eventContext(scope, instance, client.bindings, bindings)
+  }
+
+  function scheduleLive(current: Instance, path: ModelPath, delay = defaultLiveDelay, island?: string) {
     const key = JSON.stringify(path.map(String))
     window.clearTimeout(current.liveUpdates.get(key)?.timer)
     const update: PendingLiveUpdate = {
       key,
       path,
-      timer: window.setTimeout(() => dispatch(current, null, [], { update }), delay),
+      timer: window.setTimeout(() => dispatch(current, null, [], { update, island }), delay),
     }
     current.liveUpdates.set(key, update)
   }
@@ -229,7 +260,7 @@ export default defineNuxtPlugin((app) => {
   }
 
   function dispatch(current: Instance, action: string | null, args: unknown[],
-    { update, background, chain = [] }: { update?: PendingLiveUpdate, background?: boolean, chain?: string[] } = {}) {
+    { update, background, island, chain = [] }: { update?: PendingLiveUpdate, background?: boolean, island?: string, chain?: string[] } = {}) {
     const parallel = !!action && current.parallel.has(action)
     if (parallel) background = true
     const token = Symbol()
@@ -258,10 +289,15 @@ export default defineNuxtPlugin((app) => {
       current.request.action = action
       current.request.error = null
 
-      const response = await fetch(endpoint, {
+      const raw = await fetch(endpoint, {
         method: 'POST',
-        ...encodeAction({ id: current.id, action, changes, args: eventArgs, background, parallel }, submittedFiles),
+        ...encodeAction({ id: current.id, action, island, changes, args: eventArgs, background, parallel }, submittedFiles),
       })
+      const response = await readActionResponse(raw, chunk => {
+        const root = current.element.value.deref()
+        if (root?.isConnected) renderChunk(root, chunk)
+      })
+      const ok = response.status >= 200 && response.status < 300
       if (response.status === 413 && submittedFiles?.size) {
         current.request.error = 'Select up to 10 files with a combined size of at most 10 MiB.'
         return
@@ -274,22 +310,30 @@ export default defineNuxtPlugin((app) => {
         current.request.error = 'Concurrent update conflict. Please try again.'
         return
       }
-      if (!response.ok && response.status !== 422) throw new Error(`Server action failed with HTTP ${response.status}`)
+      if (!ok && response.status !== 422) throw new Error(`Server action failed with HTTP ${response.status}`)
 
-      const { html, revision, redirect, download, clientState, errors = {}, draftChanges, clientCalls = [], events = [], refCalls = [] } = await response.json() as ActionEffects & {
-        html?: string, revision: number, refCalls?: RefCall[], clientState: State, errors?: ValidationErrors, draftChanges?: DraftChange[], clientCalls?: ClientCall[],
+      const { html, island: fragment, revision, redirect, download, clientState, errors = {}, draftChanges, clientCalls = [], events = [], refCalls = [] } = response.data as ActionEffects & {
+        html?: string, island?: string, revision: number, refCalls?: RefCall[], clientState: State, errors?: ValidationErrors, draftChanges?: DraftChange[], clientCalls?: ClientCall[],
         events?: ComponentEvent[],
       }
       const root = current.element.value.deref()
       if (!root?.isConnected) return
 
-      let next: HTMLElement | null = null
+      let target: HTMLElement | undefined = root
+      let next: HTMLElement | null | undefined
       if (html !== undefined && revision > current.htmlRevision) {
         const template = document.createElement('template')
         template.innerHTML = html
-        next = template.content.querySelector<HTMLElement>(rootSelector)
-        if (!next || next.tagName !== root.tagName || next.dataset.serverState !== current.id) {
-          throw new Error('Server action rendered an incompatible root element')
+        if (fragment !== island) throw new Error('Server action returned a different island')
+        if (fragment) {
+          target = findIsland(root, current.id, fragment)
+          next = findIsland(template.content, current.id, fragment)
+          if (!target || !next) throw new Error('Missing server island target')
+        } else {
+          next = template.content.querySelector<HTMLElement>(rootSelector)
+          if (!next || next.tagName !== root.tagName || next.dataset.serverState !== current.id) {
+            throw new Error('Server action rendered an incompatible root element')
+          }
         }
       }
 
@@ -320,13 +364,13 @@ export default defineNuxtPlugin((app) => {
           if (previousQuery !== url.searchParams.toString()) history.replaceState(history.state, '', url)
         }
       }
-      if (next) {
-        current.htmlRevision = revision
-        patchServerDom(root, next)
-        renderStateText(root, current.state)
-        scanBindings(root, true)
+      if (next && target) {
+        if (!fragment) current.htmlRevision = revision
+        patchServerDom(target, next, revision)
+        renderStateText(root, current.state, target)
+        scanBindings(target, true)
       }
-      if (response.ok) {
+      if (ok) {
         if (root.hasAttribute('data-server-session')) invalidateSessionIslands()
         for (const [key, group] of submittedFiles ?? []) {
           if (current.files.get(key) === group) current.files.delete(key)
@@ -343,8 +387,8 @@ export default defineNuxtPlugin((app) => {
           console.error(error)
         }
       }
-      if (response.ok && download) saveDownload(download)
-      if (response.ok && redirect && revision === current.revision) {
+      if (ok && download) saveDownload(download)
+      if (ok && redirect && revision === current.revision) {
         const { url, replace, external } = redirect
         if (external) {
           if (replace) window.location.replace(url)
@@ -397,12 +441,12 @@ export default defineNuxtPlugin((app) => {
     const stopEffect = watchEffect(() => {
       const render = client.renders[Number(binding.value.index)]
       const scope = JSON.parse(binding.value.scope) as State
-      const vnode = render?.(eventContext(scope, instance, client.bindings), [])
-      model = updateFormModel(element, vnode, model, (path, delay) => scheduleLive(instance, path, delay))
+      const vnode = render?.(contextFor(element, scope, instance, client), [])
+      model = updateFormModel(element, vnode, model, (path, delay) => scheduleLive(instance, path, delay, islandName(element, instance.id)))
       const props = vnode?.props ?? {}
       if (props['data-livewire-init'] || props['data-livewire-poll'] || props['data-livewire-intersect']) {
         automatic ??= bindAutomaticActions(element,
-          (action, args) => dispatch(instance, action, args, { background: true }),
+          (action, args) => dispatch(instance, action, args, { background: true, island: islandName(element, instance.id) }),
           () => instance.request.pending)
         automatic.update(binding.value.index, props)
       } else {
@@ -466,7 +510,7 @@ export default defineNuxtPlugin((app) => {
     if (mounted?.instance === instance && mounted.data.index === data.index && mounted.data.scope === data.scope) return
 
     const scope = JSON.parse(data.scope) as State
-    const context = eventContext(scope, instance, client.bindings)
+    const context = contextFor(start, scope, instance, client)
     const cache: unknown[] = []
     const view = () => render(context, cache)
     if (mounted?.instance === instance && mounted.data.index === data.index) {
@@ -500,7 +544,7 @@ export default defineNuxtPlugin((app) => {
     }
     mounted?.stop()
 
-    const context = shallowRef(eventContext(JSON.parse(scope) as State, instance, client.bindings))
+    const context = shallowRef(contextFor(host, JSON.parse(scope) as State, instance, client))
     const cache: unknown[] = []
     const view = defineComponent({ setup: () => () => render(context.value, cache, undefined, context.value) })
     const clientOnly = host.hasAttribute('data-server-child-only')
@@ -516,7 +560,7 @@ export default defineNuxtPlugin((app) => {
       instance, index, scope,
       update(next: string) {
         registration.scope = next
-        context.value = eventContext(JSON.parse(next) as State, instance, client.bindings)
+        context.value = contextFor(host, JSON.parse(next) as State, instance, client)
       },
       stop() {
         children.delete(host)
@@ -542,7 +586,7 @@ export default defineNuxtPlugin((app) => {
     const mounted = models.get(root)
     if (mounted?.parent === parent && mounted.child === child) return
     mounted?.stop()
-    const dispose = linkModels(root, parent, child, path => scheduleLive(parent, path))
+    const dispose = linkModels(root, parent, child, path => scheduleLive(parent, path, defaultLiveDelay, islandName(root, parent.id)))
     models.set(root, { parent, child, stop() {
       dispose()
       models.delete(root)

@@ -1,3 +1,4 @@
+import type { StreamChunk } from '../action-stream.js'
 import type { ValidationErrors } from '../action-state.js'
 import type { ActionEffects } from './effects.js'
 import type { ComponentEvent } from './lifecycle.js'
@@ -10,6 +11,7 @@ export interface Snapshot {
   parallel?: string[]
   values: string
   actions: string[]
+  islands?: string[]
   clientKeys: string[]
   liveKeys: string[]
   uploadKeys?: string[]
@@ -34,11 +36,13 @@ export interface RefCall {
 }
 
 export interface ActionRender {
+  send: (chunk: StreamChunk) => void
   conflict?: boolean
   acquire?: () => Promise<Snapshot | undefined>
   inspect?: (snapshot: Inspection) => void
   id: string
   action: string | null
+  island?: string
   background: boolean
   route: string
   previous: Snapshot

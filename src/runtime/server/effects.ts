@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer'
+import { streamName, type StreamChunk } from '../action-stream.ts'
 
 export interface Redirect {
   url: string
@@ -17,8 +18,15 @@ export interface ActionEffects {
   download?: Download
 }
 
-export function createActionEffects() {
+export function createActionEffects(send: (chunk: StreamChunk) => void) {
   const effects: ActionEffects = {}
+
+  function stream(name: string, content: string, { replace = false } = {}) {
+    if (typeof name !== 'string' || !streamName.test(name) || typeof content !== 'string' || typeof replace !== 'boolean') {
+      throw new Error('stream() expects a channel name and text content')
+    }
+    send({ name, content, replace })
+  }
 
   function redirect(url: string, { replace = false, external = false } = {}) {
     if (typeof url !== 'string' || /[\\\u0000-\u001f\u007f]/.test(url) ||
@@ -41,5 +49,5 @@ export function createActionEffects() {
     effects.download = { name, type: mime, base64: bytes.toString('base64') }
   }
 
-  return { effects, api: { redirect, download } }
+  return { effects, api: { redirect, download, stream } }
 }
