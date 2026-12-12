@@ -41,6 +41,9 @@ function increment() {
       <button type="button" @click="$state.test.push({ id: browserCrypto.randomUUID(), value: Math.random() })">Add random entry</button>
       <EntryPreview label="Live preview (SSR)" :entry="entry" :entry-count="serverEntryCount" />
 
+      <label>Live note <input v-model.live="liveNote"></label>
+      <p>Server note: {{ noteOnServer }}</p>
+
       <ModuleSummary :entry-count="serverEntryCount" :submitted-entry="entry" />
     </div>
 

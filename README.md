@@ -7,7 +7,10 @@
 [Документация](docs/README.md) · [Быстрый старт](docs/quickstart.md)
 
 - `state()` хранит состояние компонента. `$state` меняет черновик в браузере, а серверный экшн применяет изменения.
+- [Хранилище снимков](docs/storage.md) поддерживает память процесса и Nitro Storage. Для нескольких процессов можно подключить общий Redis.
 - Именованные обработчики событий выполняются на сервере. `js()` запускает колбэк в браузере после экшна.
+- [Серверные хуки](docs/lifecycle.md) управляют инициализацией и обновлением состояния. [`dispatch()` и `on()`](docs/actions.md) связывают серверные компоненты на странице.
+- [`v-intersect` и `v-poll`](docs/directives.md) вызывают экшны при появлении элемента в окне браузера и по таймеру.
 - `$request` показывает состояние запроса. `$validate()` проверяет данные по схеме, а `$errors` содержит ошибки по полям.
 - `v-model` отправляет изменения с ближайшим экшном. `v-model.live.debounce.500ms` синхронизирует поле автоматически после паузы.
 - `v-for` обновляет HTML-строки из реактивного состояния в браузере.
@@ -20,7 +23,10 @@ An experimental Nuxt 5 module for interactive `.server.vue` components and pages
 [Documentation (Russian)](docs/README.md) · [Quickstart (Russian)](docs/quickstart.md)
 
 - `state()` holds component state. `$state` edits a browser draft that the next server action applies.
+- Snapshots use process memory by default. Configure Nitro Storage with Redis to share snapshots and locks across workers.
 - Named event handlers run on the server. `js()` runs a browser callback after the action.
+- Server hooks handle initialization and state updates. `dispatch()` and `on()` connect server components on the same page.
+- `v-intersect` and `v-poll` trigger actions on viewport changes and at regular intervals.
 - `$request` exposes request status. `$validate()` validates input against a schema, and `$errors` holds field errors.
 - `v-model` syncs changes on the next action. `v-model.live.debounce.500ms` syncs the field automatically after a pause.
 - `v-for` updates HTML rows from reactive state in the browser.
@@ -54,6 +60,23 @@ npm run dev
 Откройте / Open [playground](http://127.0.0.1:3000/).
 
 В Windows PowerShell можно использовать `npm.cmd`. In Windows PowerShell, you can use `npm.cmd`.
+
+## Тесты / Tests
+
+[Серверные тесты](docs/testing.md) через `nuxt-livewire/testing` работают без браузера. Run server component tests without a browser:
+
+```sh
+npm run test:server
+```
+
+Все тесты, включая браузерные / Full suite including browser tests:
+
+```sh
+npx playwright install chromium
+npm test
+```
+
+Для установленного Google Chrome задайте `BROWSER_CHANNEL=chrome`. To use an existing Google Chrome installation, set `BROWSER_CHANNEL=chrome`.
 
 ## Сайт документации / Documentation site
 

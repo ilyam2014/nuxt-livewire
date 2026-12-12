@@ -10,6 +10,14 @@ const moduleFiles = [
 
 export default defineNuxtConfig({
   modules: ['../src/module.ts'],
+  livewire: { storage: process.env.LIVEWIRE_TEST_REDIS_URL ? 'nitro' : 'memory' },
+  nitro: {
+    kv: {
+      livewire: process.env.LIVEWIRE_TEST_REDIS_URL
+        ? { driver: 'redis', url: process.env.LIVEWIRE_TEST_REDIS_URL, base: 'playground' }
+        : { driver: 'memory' },
+    },
+  },
   runtimeConfig: {
     playgroundDatabasePath: resolve('./.data/playground.sqlite'),
   },

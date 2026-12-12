@@ -12,7 +12,7 @@ async function submitFiles() {
   const { attachments: files } = await $validate(schema, { attachments: attachments.value })
   receipt.value = await Promise.all(files.map(async (file) => {
     const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
-    return { name: file.name, bytes: file.size, checksum: new Uint8Array(hash).toHex() }
+    return { name: file.name, bytes: file.size, checksum: Buffer.from(hash).toString('hex') }
   }))
 }
 </script>

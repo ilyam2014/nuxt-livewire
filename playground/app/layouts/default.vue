@@ -7,6 +7,7 @@
           <NuxtLink to="/">Playground</NuxtLink>
           <NuxtLink to="/gallery">Gallery</NuxtLink>
           <NuxtLink to="/data">Forms &amp; data</NuxtLink>
+          <NuxtLink to="/activity">Activity</NuxtLink>
         </nav>
       </div>
     </header>

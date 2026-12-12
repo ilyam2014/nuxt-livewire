@@ -14,6 +14,7 @@ interface Binding {
 
 const vueAutoImports = new Set(['computed', 'isRef', 'reactive', 'ref', 'shallowReactive', 'shallowRef', 'toRef', 'toRefs', 'unref'])
 const expressionGlobals = new Set(['Array', 'Boolean', 'Date', 'Intl', 'JSON', 'Math', 'Number', 'Object', 'String', 'undefined'])
+export const lifecycleNames = ['onInit', 'onHydrate', 'onStateUpdating', 'onStateUpdated', 'onRendering', 'on', 'dispatch']
 
 export function analyzeComponentScript(source: string, lang: string | undefined, isServerImport: (specifier: string) => boolean) {
   const file = ts.createSourceFile(`component.${lang ?? 'js'}`, source, ts.ScriptTarget.Latest, true)
@@ -94,8 +95,11 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
     return ts.isIdentifier(node.expression) && node.expression.text === 'js' && !getChecker().getSymbolAtLocation(node.expression)
   }
 
+  const lifecycle = new Set<string>()
   const clientScripts: Array<{ call: ts.CallExpression, callback: ts.ArrowFunction | ts.FunctionExpression }> = []
   function collectClientScripts(node: ts.Node) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && lifecycleNames.includes(node.expression.text) &&
+      !getChecker().getSymbolAtLocation(node.expression)) lifecycle.add(node.expression.text)
     if (ts.isCallExpression(node) && isClientScriptCall(node)) {
       const callback = node.arguments[0]
       if (!callback || (!ts.isArrowFunction(callback) && !ts.isFunctionExpression(callback))) {
@@ -386,7 +390,9 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
       (Boolean(bindings.get(name)?.handler) || usesState(name) && canReplay(name))
   }
 
-  return { stateNames, queryNames, uploadNames, serverValues, componentImports, hasBinding: (name: string) => bindings.has(name) || serverValues.has(name),
+  return { stateNames, queryNames, uploadNames, serverValues, componentImports, lifecycle,
+    isHandler: (name: string) => Boolean(bindings.get(name)?.handler),
+    hasBinding: (name: string) => bindings.has(name) || serverValues.has(name),
     usesState, isServerOnly(name: string) {
       const binding = bindings.get(name)
       return binding ? usesServerImport(binding) : false

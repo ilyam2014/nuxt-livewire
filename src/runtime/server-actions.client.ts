@@ -2,6 +2,8 @@ import { defineNuxtPlugin, useRuntimeConfig } from 'nuxt/app'
 import { computed, createStaticVNode, defineComponent, h, hydrate, isRef, patchProp, reactive, render as renderVue, shallowReactive, shallowReadonly, shallowRef, Suspense, toDisplayString, unref, watchEffect } from 'vue'
 import clientModules from '#server-action-clients'
 import { idleRequest, type ValidationErrors } from './action-state.js'
+import { bindAutomaticActions } from './automatic-actions.client.js'
+import type { ComponentEvent } from './server/lifecycle.js'
 import { snapshotEventArguments } from './event-arguments.client.js'
 import { updateFormModel } from './form-model.client.js'
 import { collectLiveChanges, preserveLocalEdits, snapshotValue, type ModelPath } from './live-model.client.js'
@@ -9,7 +11,8 @@ import { updateQueryParameters, type QueryBinding } from './query-state.js'
 import { childSelector, findListEnd, listSelector, manageChild, patchServerDom } from './server-dom.client.js'
 import { mountServerList } from './server-list.client.js'
 import { trackServerWrites } from './server-state.client.js'
-import { bindUpload, encodeAction } from './upload.client.js'
+import { bindUpload } from './upload.client.js'
+import { encodeAction } from './encode-action.js'
 import type { ClientCall, DraftChange } from './server/snapshots.js'
 
 const rootSelector = '[data-server-state]'
@@ -144,13 +147,28 @@ export default defineNuxtPlugin((app) => {
     const update: PendingLiveUpdate = {
       key,
       path,
-      timer: window.setTimeout(() => dispatch(current, null, [], update), delay),
+      timer: window.setTimeout(() => dispatch(current, null, [], { update }), delay),
     }
     current.liveUpdates.set(key, update)
   }
 
-  function dispatch(current: Instance, action: string | null, args: unknown[], update?: PendingLiveUpdate) {
-    if (action !== null) clearLiveUpdates(current)
+  function deliver(events: ComponentEvent[], chain: string[]) {
+    for (const { name, args } of events) {
+      if (chain.includes(name)) continue
+      const delivered = new Set<string>()
+      for (const root of document.querySelectorAll<HTMLElement>('[data-server-state][data-server-listeners]')) {
+        const id = root.dataset.serverState
+        if (!id || delivered.has(id) || !JSON.parse(root.dataset.serverListeners!).includes(name)) continue
+        delivered.add(id)
+        dispatch(getInstance(root, id), `@event:${name}`, args, { background: true, chain: [...chain, name] })
+      }
+    }
+  }
+
+  function dispatch(current: Instance, action: string | null, args: unknown[],
+    { update, background, chain = [] }: { update?: PendingLiveUpdate, background?: boolean, chain?: string[] } = {}) {
+    const submit = action !== null && !background
+    if (submit) clearLiveUpdates(current)
     const eventArgs = snapshotEventArguments(args)
     current.pending = current.pending.then(async () => {
       if (update) {
@@ -161,22 +179,21 @@ export default defineNuxtPlugin((app) => {
 
       const previous = current.baseline.value
       const keys = [...previous.keys()]
-      const changes = update
-        ? collectLiveChanges(current.state, previous, [update.path])
-        : Object.fromEntries(keys
+      const changes = update ? collectLiveChanges(current.state, previous, [update.path])
+        : background ? {} : Object.fromEntries(keys
             .filter(key => JSON.stringify(current.state[key]) !== previous.get(key))
             .map(key => [key, current.state[key]]))
       if (action === null && Object.keys(changes).length === 0) return
 
       const submitted = new Map([...previous, ...snapshotState(changes)])
-      const submittedFiles = action === null ? undefined : new Map(current.files)
+      const submittedFiles = submit ? new Map(current.files) : undefined
       current.request.pending = true
       current.request.action = action
       current.request.error = null
 
       const response = await fetch(endpoint, {
         method: 'POST',
-        ...encodeAction({ id: current.id, action, changes, args: eventArgs }, submittedFiles),
+        ...encodeAction({ id: current.id, action, changes, args: eventArgs, background }, submittedFiles),
       })
       if (response.status === 413 && submittedFiles?.size) {
         current.request.error = 'Select up to 10 files with a combined size of at most 10 MiB.'
@@ -184,8 +201,9 @@ export default defineNuxtPlugin((app) => {
       }
       if (!response.ok && response.status !== 422) throw new Error(`Server action failed with HTTP ${response.status}`)
 
-      const { html, clientState, errors = {}, draftChanges, clientCalls = [] } = await response.json() as {
+      const { html, clientState, errors = {}, draftChanges, clientCalls = [], events = [] } = await response.json() as {
         html: string, clientState: State, errors?: ValidationErrors, draftChanges?: DraftChange[], clientCalls?: ClientCall[],
+        events?: ComponentEvent[],
       }
       const root = current.element.value.deref()
       if (!root?.isConnected) return
@@ -200,6 +218,8 @@ export default defineNuxtPlugin((app) => {
       const baseline = snapshotState(clientState)
       const drafts = new Map(draftChanges?.map(change => [change.key, change]))
       for (const key of new Set([...keys, ...baseline.keys()])) {
+        // A pre-update hook can reject a change before it reaches the server snapshot.
+        if (response.status === 422 && Object.hasOwn(changes, key)) continue
         const draft = drafts.get(key)
         const value = draft ? preserveLocalEdits(clientState[key], snapshotValue(draft.before), snapshotValue(draft.after)) : clientState[key]
         if (JSON.stringify(current.state[key]) !== submitted.get(key)) {
@@ -228,6 +248,7 @@ export default defineNuxtPlugin((app) => {
       patchServerDom(root, next)
       renderStateText(root, current.state)
       scanBindings(root, true)
+      if (response.ok) deliver(events, chain)
       for (const { index, args } of clientCalls) {
         const script = current.client?.scripts?.[index]
         if (!script) continue
@@ -270,6 +291,7 @@ export default defineNuxtPlugin((app) => {
     registration?.stop()
 
     const binding = shallowRef(data)
+    let automatic: ReturnType<typeof bindAutomaticActions> | undefined
     const stopUpload = upload && element instanceof HTMLInputElement
       ? bindUpload(element, upload, instance.files)
       : undefined
@@ -281,6 +303,15 @@ export default defineNuxtPlugin((app) => {
       const vnode = render?.(eventContext(scope, instance, client.bindings), [])
       model = updateFormModel(element, vnode, model, (path, delay) => scheduleLive(instance, path, delay))
       const props = vnode?.props ?? {}
+      if (props['data-livewire-poll'] || props['data-livewire-intersect']) {
+        automatic ??= bindAutomaticActions(element,
+          (action, args) => dispatch(instance, action, args, { background: true }),
+          () => instance.request.pending)
+        automatic.update(binding.value.index, props)
+      } else {
+        automatic?.stop()
+        automatic = undefined
+      }
       const contextProps = String(props['data-server-context-props'] ?? '').split(' ')
       const next = Object.fromEntries(Object.entries(props).filter(([name, value]) =>
         contextProps.includes(name) || (name !== 'onUpdate:modelValue' && /^on[^a-z]/.test(name) && value != null)))
@@ -298,6 +329,7 @@ export default defineNuxtPlugin((app) => {
       },
       stop() {
         stopEffect()
+        automatic?.stop()
         stopUpload?.()
         model = updateFormModel(element, undefined, model)
         for (const name of Object.keys(active)) patchProp(element, name, active[name], null)

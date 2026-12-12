@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict'
+import test, { after } from 'node:test'
+import { mountServerComponent } from 'nuxt-livewire/testing'
+
+process.env.NUXT_PLAYGROUND_DATABASE_PATH = ':memory:'
+
+if (process.env.LIVEWIRE_TEST_REDIS_URL) {
+  after(async () => {
+    const { useKV } = await import('../playground/.output/server/index.mjs')
+    await useKV().dispose()
+  })
+}
+
+function mount(name, options) {
+  return mountServerComponent(name, { rootDir: 'playground', ...options })
+}
+
+test('independent instances keep private state between actions without exposing it for writes', async () => {
+  const [first, second] = await Promise.all([mount('ModuleDemo'), mount('ModuleDemo')])
+  first.assertState('count', 1).assertSee('Server count: 1')
+  assert.throws(() => first.set('count', 12), /not writable/)
+  await Promise.all([first.call('increment'), second.call('increment')])
+  await first.call('increment')
+  first.assertState('count', 3).assertSee('Server count: 3').assertDontSee('Server count: 1')
+  second.assertState('count', 2)
+  assert.throws(() => second.assertState('missing', undefined), /Unknown state path/)
+})
+
+test('props and server-rendered text support static islands, escaped HTML and Unicode', async () => {
+  const summary = await mount('ModuleSummary', { props: { submittedEntry: '<тест> & 2', entryCount: 7 } })
+  summary.assertSee('Entries seen by server: 7').assertSee('Submitted entry <тест> & 2')
+  assert.match(summary.html, /&lt;тест&gt;/)
+  assert.throws(() => summary.assertSee('data-island-uid'), /Expected ModuleSummary/)
+})
+
+test('live sync leaves other drafts pending until an explicit action', async () => {
+  const demo = await mount('ModuleDemo')
+  demo.set('entry', 'later').set('test.0.value', 'edited').assertState('entry', '')
+  await demo.sync('liveNote', 'now')
+  demo.assertState('liveNote', 'now').assertSee('Server note: now')
+    .assertState('test.0.value', 'a').assertState('entry', '')
+  await demo.call('increment')
+  demo.assertState('test.0.value', 'edited').assertState('test.1.value', 'b')
+    .assertState('entry', 'later').assertSee('Submitted entry later')
+})
+
+test('new edits made in flight survive the preceding response', async () => {
+  const demo = await mount('ModuleDemo')
+  const pending = demo.set('entry', 'submitted').call('increment')
+  demo.set('entry', 'new draft')
+  await pending
+  demo.assertState('entry', 'submitted')
+  await demo.call('increment')
+  demo.assertState('entry', 'new draft')
+})
+
+test('validation failure keeps the last server value and a retry emits the normalized payload', async () => {
+  const page = await mount('page_activity', { url: '/activity' })
+  page.assertState('message', 'Hello').assertState('updates', 0)
+  await page.set('message', '  ').call('publish')
+  page.assertStatus(422).assertHasErrors('message').assertSee('Enter a message.')
+    .assertState('message', 'Hello').assertNotDispatched('message-published')
+  await page.set('message', '  Привет  ').call('publish')
+  page.assertStatus(200).assertHasNoErrors().assertState('updates', 2)
+    .assertState('previous', 'Hello').assertDispatched('message-published', 'Привет')
+  await page.call('tick')
+  page.assertState('ticks', 1).assertNotDispatched('message-published')
+})
+
+test('incoming events call registered listeners and unknown actions fail explicitly', async () => {
+  const summary = await mount('ActivitySummary')
+  await summary.dispatch('message-published', 'hello')
+  summary.assertState('received', 1).assertState('last', 'hello').assertSee('Last message: hello')
+  await assert.rejects(summary.dispatch('unknown'), /HTTP 404/)
+  await assert.rejects(summary.call('unknown'), /HTTP 404/)
+  await summary.dispatch('message-published', 'second')
+  summary.assertState('received', 2)
+})
+
+test('URL state is initialized from the route and restored from the action snapshot', async () => {
+  const page = await mount('page_data', { url: '/data?page=4&q=Alice' })
+  page.assertState('page', 4).assertState('search', 'Alice')
+  await page.set('search', 'Bob').call('filterUsers')
+  page.assertState('search', 'Bob').assertState('page', 1)
+  await page.call('previousPage')
+  page.assertState('search', 'Bob').assertState('page', 1)
+})
+
+test('a nested form updates SQLite only after validation succeeds', async () => {
+  const users = await mount('page_index', { url: '/' })
+  users.assertSee('No users yet.')
+  await users.call('addUser')
+  await users.call('editUser', 1)
+  users.assertState('editingUserId', 1)
+  const original = users.get('editForm.name')
+  await users.set('editForm.name', '  Ирина  ').set('editForm.email', 'invalid').call('saveUser')
+  users.assertHasErrors('email').assertState('editingUserId', 1)
+  const other = await mount('page_index', { url: '/' })
+  other.assertSee(original).assertDontSee('Ирина')
+  await users.set('editForm.email', 'irina@example.test').call('saveUser')
+  users.assertHasNoErrors().assertState('editingUserId', null).assertSee('Ирина · irina@example.test')
+  await other.call('editUser', 1)
+  other.assertState('editForm', { name: 'Ирина', email: 'irina@example.test' })
+  await users.call('removeUser', 1)
+  users.assertSee('No users yet.')
+})
+
+test('multipart uploads run server validation and clear submitted files after success', async () => {
+  const form = await mount('FileUploadExample')
+  await form.call('submitFiles')
+  form.assertStatus(422).assertHasErrors('attachments')
+  await form.attach('attachments', new File(['abc'], 'a.txt'), new File(['test'], 'b.txt')).call('submitFiles')
+  form.assertHasNoErrors().assertState('receipt.0.bytes', 3).assertState('receipt.1.name', 'b.txt')
+    .assertSee('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
+  await form.call('submitFiles')
+  form.assertHasErrors('attachments')
+})

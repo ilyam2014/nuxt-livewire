@@ -2,10 +2,19 @@ import { isBuiltin } from 'node:module'
 import { dirname, isAbsolute, relative, resolve as resolvePath, sep } from 'node:path'
 import { addImports, addPlugin, addServerHandler, addTypeTemplate, addVitePlugin, createResolver, defineNuxtModule, resolveAlias } from '@nuxt/kit'
 import { manifestId, serverEventPlugin } from './server-event-transform.ts'
+import { lifecycleNames } from './component-script.ts'
+import { snapshotDefaults, validateSnapshotOptions } from './runtime/server/snapshot-storage.ts'
+import type { SnapshotOptions } from './runtime/server/snapshot-storage.js'
 
-export default defineNuxtModule({
-  meta: { name: 'nuxt-livewire' },
-  setup(_options, nuxt) {
+export type ModuleOptions = Partial<SnapshotOptions>
+
+export default defineNuxtModule<ModuleOptions>({
+  meta: { name: 'nuxt-livewire', configKey: 'livewire' },
+  defaults: snapshotDefaults,
+  setup(options, nuxt) {
+    const config = { ...snapshotDefaults, ...options }
+    validateSnapshotOptions(config)
+    nuxt.options.runtimeConfig.livewire = config
     const { resolve } = createResolver(import.meta.url)
     const runtimeDir = resolve('../src/runtime')
 
@@ -80,6 +89,8 @@ export default defineNuxtModule({
         'import "vue"',
         `import type { RequestState, ValidationErrors } from ${JSON.stringify(resolve(runtimeDir, 'action-state'))}`,
         `import type { validate } from ${JSON.stringify(resolve(runtimeDir, 'server/validation'))}`,
+        `import type { createLifecycle } from ${JSON.stringify(resolve(runtimeDir, 'server/lifecycle'))}`,
+        ...lifecycleNames.map(name => `declare global { const ${name}: ReturnType<typeof createLifecycle>['api']['${name}'] }`),
         'declare global { const $state: Record<string, any> }',
         'declare global { const $request: Readonly<RequestState>; const $errors: Readonly<ValidationErrors>; const $validate: typeof validate }',
         'declare global { function js<Args extends unknown[]>(callback: (...args: Args) => unknown, ...args: Args): void }',

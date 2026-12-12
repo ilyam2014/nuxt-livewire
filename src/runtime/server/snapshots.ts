@@ -1,4 +1,6 @@
 import type { ValidationErrors } from '../action-state.js'
+import type { ComponentEvent } from './lifecycle.js'
+import type { Inspection } from './inspection.js'
 
 export interface Snapshot {
   values: string
@@ -21,39 +23,16 @@ export interface ClientCall {
 }
 
 export interface ActionRender {
+  inspect?: (snapshot: Inspection) => void
   id: string
   action: string | null
+  background: boolean
   route: string
   previous: Snapshot
   changes: Record<string, unknown>
   args: unknown[]
   files?: Map<string, File[]>
-  next?: { snapshot: Snapshot, clientState: string, draftChanges: DraftChange[], clientCalls: ClientCall[], validationFailed: boolean }
-}
-
-interface Instance {
-  route: string
-  snapshot: Snapshot
-  updatedAt: number
-  pending: boolean
+  next?: { snapshot: Snapshot, clientState: string, draftChanges: DraftChange[], clientCalls: ClientCall[], events: ComponentEvent[], validationFailed: boolean }
 }
 
 export const actionRenderKey = 'nuxtLivewireActionRender'
-const instanceKey = Symbol.for('nuxt-livewire.server-action-instances')
-const server = globalThis as typeof globalThis & { [instanceKey]?: Map<string, Instance> }
-export const instances = server[instanceKey] ??= new Map()
-const instanceLifetime = 30 * 60 * 1000
-
-export function storeInstance(id: string, instance: Instance) {
-  instances.delete(id)
-  instances.set(id, instance)
-
-  for (const [key, value] of instances) {
-    if (instances.size <= 1024 && !isExpired(value)) break
-    if (!value.pending) instances.delete(key)
-  }
-}
-
-export function isExpired(instance: Instance) {
-  return Date.now() - instance.updatedAt > instanceLifetime
-}

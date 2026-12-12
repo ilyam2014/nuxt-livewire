@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import GallerySentinel from '../components/GallerySentinel.vue'
 import { galleryPhotos } from '../data/gallery'
 
 const batchSize = 6
@@ -37,7 +36,12 @@ function loadMore() {
       </li>
     </ul>
 
-    <GallerySentinel :loaded="loaded" @load-more="loadMore" />
+    <div :key="loaded" v-intersect.once="loadMore" class="gallery-sentinel">
+      <button type="button" aria-controls="gallery-grid" :disabled="$request.pending" @click="loadMore">
+        {{ $request.pending ? 'Loading…' : 'Load more photos' }}
+      </button>
+      <p class="sr-only" role="status">{{ loaded }} photos shown</p>
+    </div>
   </main>
 </template>
 
@@ -100,5 +104,42 @@ figcaption {
   .gallery-grid {
     grid-template-columns: 1fr;
   }
+}
+
+.gallery-sentinel {
+  display: grid;
+  justify-items: center;
+  min-block-size: 4rem;
+  margin-block-start: 2rem;
+}
+
+button {
+  align-self: start;
+  min-inline-size: 10rem;
+  border: 1px solid #aebfb4;
+  border-radius: .5rem;
+  padding: .625rem 1.125rem;
+  color: #224e3e;
+  background: #fcfdf9;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button:hover {
+  background: #e5eee6;
+}
+
+button:disabled {
+  cursor: wait;
+}
+
+.sr-only {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 </style>

@@ -4,12 +4,16 @@ import { idleRequest, type ValidationErrors } from '../action-state.js'
 import { queryBindings } from '../composables/url-state.js'
 import { matchesQueryType, type QueryBinding } from '../query-state.js'
 import { stateScopes } from '../state-scope.js'
-import { actionRenderKey, storeInstance, type ActionRender, type ClientCall, type DraftChange } from './snapshots.js'
+import { createLifecycle } from './lifecycle.js'
+import { getInspector } from './inspection.js'
+import { actionRenderKey, type ActionRender, type ClientCall, type DraftChange } from './snapshots.js'
+import { useSnapshotStorage } from './storage.js'
 import { FormValidationError, validate } from './validation.js'
 
 type ClientState = Record<string, { value: unknown }>
 
-export function useServerActions() {
+export function useServerActions(deferChanges = false) {
+  const lifecycle = createLifecycle()
   const app = useNuxtApp()
   const event = useRequestEvent(app)
   const instance = getCurrentInstance()
@@ -23,10 +27,13 @@ export function useServerActions() {
   if (!event || !instance || !island || !event.url.pathname.startsWith('/__nuxt_island/')) {
     return {
       id: undefined, name: undefined, island: undefined, clientState: undefined, validationErrors: undefined, queryState: undefined,
-      draft, errors, request: idleRequest, validate, queueClientCall,
+      draft, errors, request: idleRequest, validate, queueClientCall, api: lifecycle.api, listenerNames: undefined, inspect: undefined,
       bind: <T>(_name: string, value: T) => value,
       bindUpload: <T>(_name: string, value: T) => value,
-      async finish() {},
+      async finish() {
+        await lifecycle.init.run()
+        await lifecycle.rendering.run()
+      },
     }
   }
 
@@ -48,6 +55,11 @@ export function useServerActions() {
 
   const component = {
     id,
+    inspect: resume?.inspect ?? getInspector(event.context),
+    api: lifecycle.api,
+    get listenerNames() {
+      if (lifecycle.listeners.size) return JSON.stringify([...lifecycle.listeners.keys()])
+    },
     name: island.name,
     island: event.url.pathname,
     draft,
@@ -68,8 +80,10 @@ export function useServerActions() {
       if (resume && Object.hasOwn(resume.changes, name)) {
         const change = resume.changes[name]
         if (binding && !matchesQueryType(binding.initial, change)) throw createError({ status: 400 })
-        value.value = change
-        applied.add(name)
+        if (!deferChanges) {
+          value.value = change
+          applied.add(name)
+        }
       }
       return value
     },
@@ -84,35 +98,46 @@ export function useServerActions() {
       let draftChanges: DraftChange[] = []
       const calls: ClientCall[] = []
       let validationFailed = false
+      for (const [name, group] of lifecycle.listeners) handlers[`@event:${name}`] = group.run
       if (resume) {
         const action = resume.action
         const handler = action !== null && Object.hasOwn(handlers, action) ? handlers[action] : undefined
         if (action !== null && !handler) throw createError({ status: 404 })
-        for (const [key, value] of Object.entries(resume.changes)) {
-          const field = Object.hasOwn(clientState, key) ? clientState[key] : undefined
-          if (!field || (action === null && !liveKeys.includes(key))) throw createError({ status: 400 })
-          if (!applied.has(key)) field.value = value
-        }
-        if (handler) {
+        if (handler && !resume.background) {
           for (const key of Object.keys(errors)) delete errors[key]
-          Object.assign(draft, JSON.parse(readClientState()))
-          const before = new Map(clientKeys.map(key => [key, JSON.stringify(draft[key])]))
-          clientCalls = calls
-          try {
-            await app.runWithContext(() => handler(...resume.args))
-          } catch (error) {
-            if (!(error instanceof FormValidationError)) throw error
-
-            validationFailed = true
-            Object.assign(errors, error.errors)
-            calls.length = 0
-          } finally {
-            clientCalls = undefined
-          }
-          draftChanges = clientKeys.map(key => ({ key, before: before.get(key), after: JSON.stringify(draft[key]) }))
-            .filter(change => change.before !== change.after)
         }
+        clientCalls = calls
+        try {
+          await app.runWithContext(lifecycle.hydrate.run)
+          for (const [key, value] of Object.entries(resume.changes)) {
+            const field = Object.hasOwn(clientState, key) ? clientState[key] : undefined
+            if (!field || (action === null && !liveKeys.includes(key))) throw createError({ status: 400 })
+            if (applied.has(key)) continue
+            const previous = field.value
+            await app.runWithContext(() => lifecycle.updating.run(key, value, previous))
+            field.value = value
+            await app.runWithContext(() => lifecycle.updated.run(key, value, previous))
+          }
+          if (handler) {
+            Object.assign(draft, JSON.parse(readClientState()))
+            const before = new Map(clientKeys.map(key => [key, JSON.stringify(draft[key])]))
+            await app.runWithContext(() => handler(...resume.args))
+            draftChanges = clientKeys.map(key => ({ key, before: before.get(key), after: JSON.stringify(draft[key]) }))
+              .filter(change => change.before !== change.after)
+          }
+        } catch (error) {
+          if (!(error instanceof FormValidationError)) throw error
+          validationFailed = true
+          Object.assign(errors, error.errors)
+          calls.length = 0
+          lifecycle.events.length = 0
+        } finally {
+          clientCalls = undefined
+        }
+      } else {
+        await app.runWithContext(lifecycle.init.run)
       }
+      await app.runWithContext(lifecycle.rendering.run)
 
       const renderedClientState = readClientState()
       for (const key of Object.keys(draft)) delete draft[key]
@@ -129,9 +154,9 @@ export function useServerActions() {
 
       event.res.headers.set('cache-control', 'no-store')
       if (resume) {
-        resume.next = { snapshot, clientState: renderedClientState, draftChanges, clientCalls: calls, validationFailed }
+        resume.next = { snapshot, clientState: renderedClientState, draftChanges, clientCalls: calls, events: lifecycle.events, validationFailed }
       } else if (snapshot.actions.length || snapshot.liveKeys.length) {
-        storeInstance(id, { route, snapshot, updatedAt: Date.now(), pending: false })
+        await useSnapshotStorage().create(id, { route, snapshot })
       }
     },
   }

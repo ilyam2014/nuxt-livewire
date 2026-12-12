@@ -50,6 +50,39 @@ export function compileEventTemplate(tag: string, directives: string[], index: n
   return compileClientTemplate(`<${tag} ${directives.join(' ')} />`, `__renderEvent${index}`, filename, lang)
 }
 
+function namedAction(expression: string) {
+  const file = parseJavaScript(`(${expression})`)
+  const statement = file.statements[0]
+  if (!statement || !ts.isExpressionStatement(statement) || !ts.isParenthesizedExpression(statement.expression)) return
+  const node = statement.expression.expression
+  const action = ts.isCallExpression(node) ? node.expression : node
+  if (!ts.isIdentifier(action) || !action.text) return
+  const args = ts.isCallExpression(node) ? node.arguments.map(arg => arg.getText(file)).join(', ') : ''
+  return { name: action.text, args }
+}
+
+export function automaticAction(expression: string | undefined, modifiers: string[], poll: boolean) {
+  const handler = poll && expression === undefined ? { name: '@refresh', args: '' } : namedAction(expression ?? '')
+  if (!handler) return
+  const { name, args } = handler
+  const options = { action: name, once: false, leave: false, interval: 2500, visible: false, keepAlive: false }
+  if (!poll && modifiers.includes('enter') && modifiers.includes('leave')) return
+  let intervalSet = false
+  for (const modifier of modifiers) {
+    if (!poll && modifier === 'once') options.once = true
+    else if (!poll && modifier === 'leave') options.leave = true
+    else if (!poll && modifier === 'enter') continue
+    else if (poll && modifier === 'visible') options.visible = true
+    else if (poll && modifier === 'keep-alive') options.keepAlive = true
+    else if (poll && !intervalSet && /^\d+(ms|s)$/.test(modifier)) {
+      intervalSet = true
+      options.interval = Number.parseInt(modifier, 10) * (modifier.endsWith('ms') ? 1 : 1000)
+      if (options.interval < 1 || options.interval > 2 ** 31 - 1) return
+    } else return
+  }
+  return { name, binding: `{ ...${JSON.stringify(options)}, args: [${args}] }` }
+}
+
 export function compileListTemplate(source: string, index: number, filename: string, lang?: string) {
   return compileClientTemplate(source, `__renderList${index}`, filename, lang, true)
 }

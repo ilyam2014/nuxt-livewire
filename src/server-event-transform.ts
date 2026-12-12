@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { camelize, capitalize } from 'vue'
 import { MagicString, parse, type SFCTemplateBlock } from 'vue/compiler-sfc'
 import { analyzeComponentScript } from './component-script.ts'
-import { bindingNames, compileChildTemplate, compileEventTemplate, compileListTemplate, modelStatePath } from './event-template.ts'
+import { automaticAction, bindingNames, compileChildTemplate, compileEventTemplate, compileListTemplate, modelStatePath } from './event-template.ts'
 
 type TemplateNodes = NonNullable<SFCTemplateBlock['ast']>['children']
 type TemplateNode = TemplateNodes[number]
@@ -12,7 +12,7 @@ type ElementProp = ElementNode['props'][number]
 const modeledTags = new Set(['input', 'textarea', 'select'])
 const modelProps = new Set(['type', 'value', 'multiple', 'true-value', 'false-value'])
 const structuralDirectives = new Set(['if', 'else-if', 'else', 'for', 'once', 'memo'])
-const rootAttributes = ' :data-server-state="__serverActions.id" :data-server-component="__serverActions.name" :data-server-island="__serverActions.island" :data-client-state="__serverActions.clientState" :data-server-errors="__serverActions.validationErrors" :data-server-query="__serverActions.queryState"'
+const rootAttributes = ' :data-server-state="__serverActions.id" :data-server-component="__serverActions.name" :data-server-island="__serverActions.island" :data-client-state="__serverActions.clientState" :data-server-errors="__serverActions.validationErrors" :data-server-query="__serverActions.queryState" :data-server-listeners="__serverActions.listenerNames"'
 
 function usesRequestContext(expression: string) {
   return /\$(?:request|errors)\b/.test(expression)
@@ -87,7 +87,7 @@ export function serverEventPlugin(
       return processComponent(await readFile(file, 'utf8'), file, clientComponents, isServerImport)?.client ??
         'export default () => ({ bindings: {}, renders: [], lists: [], children: [], scripts: [] })'
     },
-    transform(source: string, id: string) {
+    transform(source: string, id: string): { code: string, map: ReturnType<MagicString['generateMap']> } | undefined {
       if (!id.endsWith('.server.vue')) return
       return processComponent(source, id, clientComponents, isServerImport)?.server
     },
@@ -125,6 +125,7 @@ function processComponent(
   const fromTemplate = new Set<string>()
   const liveKeys = new Set<string>()
   const uploads = new Set<string>()
+  let refresh = false
   const textBindings: Array<{ start: number, end: number, key: string, path: string }> = []
 
   function addChild(node: ElementNode, path: string, scope: Set<string>) {
@@ -248,6 +249,9 @@ function processComponent(
         }
       }
 
+      if (node.tagType !== 0 && hasDirective(node, 'intersect', 'poll')) {
+        throw new Error(`${id}: v-intersect and v-poll require a native element`)
+      }
       if (node.tagType === 1) {
         const path = components.get(node.tag) ?? components.get(capitalize(camelize(node.tag)))
         if (path) {
@@ -262,6 +266,18 @@ function processComponent(
         const events = node.props.filter(prop => prop.type === 7 && prop.name === 'on')
         const requestBindings: string[] = []
         const requestPropNames: string[] = []
+        for (const prop of node.props) {
+          if (prop.type !== 7 || (prop.name !== 'intersect' && prop.name !== 'poll')) continue
+          const action = !prop.arg && (!prop.exp || prop.exp.type === 4) &&
+            automaticAction(prop.exp?.content, prop.modifiers.map(item => item.content), prop.name === 'poll')
+          if (!action || scope.has(action.name) || (action.name !== '@refresh' && !analysis.isHandler(action.name))) {
+            throw new Error(`${id}: invalid ${prop.loc.source}. Use a named server action and supported modifiers.`)
+          }
+          if (action.name === '@refresh') refresh = true
+          else eventReferences.add(action.name)
+          requestBindings.push(`:data-livewire-${prop.name}='${escapeAttribute(action.binding)}'`)
+          output.remove(prop.loc.start.offset, prop.loc.end.offset)
+        }
         if (!inList && node.loc.start.offset >= activeListEnd) {
           for (const prop of node.props) {
             if (prop.type !== 7 || prop.name !== 'bind' || prop.arg?.type !== 4 || !prop.arg.isStatic ||
@@ -358,7 +374,7 @@ function processComponent(
   }
 
   visit(roots)
-  if (!renders.length && !fromTemplate.size && !listRegions.length && !children.length && !analysis.queryNames.size) return
+  if (!renders.length && !fromTemplate.size && !listRegions.length && !children.length && !analysis.queryNames.size && !analysis.lifecycle.size) return
 
   const listOutput = output.clone()
   for (const model of trackedModels) listOutput.remove(model.start, model.end)
@@ -396,10 +412,16 @@ function processComponent(
     if (start === end) output.appendLeft(scriptStart + start, replacement)
     else output.overwrite(scriptStart + start, scriptStart + end, replacement)
   })
-  const bindings = [...client.serverActions].map(name => `[${JSON.stringify(name)}]: ${name}`).join(', ')
+  const bindings = [...client.serverActions].map(name => `[${JSON.stringify(name)}]: ${name}`)
+  if (refresh) bindings.push('"@refresh": () => {}')
   const publicState = [...client.publicState].map(name => `[${JSON.stringify(name)}]: ${name}`).join(', ')
-  output.appendLeft(scriptStart, `\nimport { useServerActions as __useServerActions } from '#server-action-runtime'\nconst __serverActions = __useServerActions()\nconst $state = __serverActions.draft\nconst $request = __serverActions.request\nconst $errors = __serverActions.errors\nconst $validate = __serverActions.validate\n`)
-  output.appendLeft(script.loc.end.offset, `\nawait __serverActions.finish({ ${bindings} }, { ${publicState} }, ${JSON.stringify([...liveKeys])})\n`)
+  const lifecycle = [...analysis.lifecycle]
+  const deferChanges = lifecycle.some(name => name === 'onHydrate' || name.startsWith('onState'))
+  const registrations = lifecycle.length ? `const { ${lifecycle.join(', ')} } = __serverActions.api\n` : ''
+  output.appendLeft(scriptStart, `\nimport { useServerActions as __useServerActions } from '#server-action-runtime'\nconst __serverActions = __useServerActions(${deferChanges})\nconst $state = __serverActions.draft\nconst $request = __serverActions.request\nconst $errors = __serverActions.errors\nconst $validate = __serverActions.validate\n${registrations}`)
+  const fields = [...analysis.stateNames].map(name => `[${JSON.stringify(name)}]: ${name}.value`).join(', ')
+  output.appendLeft(script.loc.end.offset, `\nawait __serverActions.finish({ ${bindings.join(', ')} }, { ${publicState} }, ${JSON.stringify([...liveKeys])})\n` +
+    `__serverActions.inspect?.({ name: __serverActions.name, id: __serverActions.id, state: { ${fields} }, clientKeys: ${JSON.stringify([...client.publicState])} })\n`)
 
   return { server: { code: output.toString(), map: output.generateMap({ hires: true }) }, client: client.code }
 }

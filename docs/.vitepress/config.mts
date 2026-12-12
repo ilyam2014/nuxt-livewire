@@ -29,6 +29,7 @@ export default defineConfig({
           { text: 'Загрузка файлов', link: '/uploads' },
           { text: 'Пагинация', link: '/pagination' },
           { text: 'Вложенные компоненты', link: '/nesting' },
+          { text: 'Тестирование', link: '/testing' },
         ],
       },
       {
@@ -36,6 +37,7 @@ export default defineConfig({
         items: [
           { text: 'Директивы шаблона', link: '/directives' },
           { text: 'Цикл обновления', link: '/lifecycle' },
+          { text: 'Хранилище снимков', link: '/storage' },
         ],
       },
     ],
