@@ -64,6 +64,7 @@ page.assertState('page', 1)
 | `props` | Входные данные `defineProps()` в формате JSON. |
 | `url` | Путь страницы с query-параметрами для `urlState()`. |
 | `baseURL` | Префикс маршрутов приложения, если задан `app.baseURL`. |
+| `cookies` | `Map<string, string>` для передачи cookie между запросами и повторными монтированиями. |
 | `headers` | Заголовки для каждого запроса, например тестовый cookie. |
 
 Тесты выполняют настоящий серверный код. Подключайте тестовую базу и подменяйте внешние сервисы до первого монтирования. Экземпляры хранят разные снимки, но используют одну базу в пределах приложения.
@@ -95,6 +96,8 @@ summary.assertState('received', 1).assertSee('Привет')
 | `await dispatch(name, ...args)` | Вызывает обработчики входящего события текущего экземпляра. |
 | `get(path)`, `assertState(path, expected)` | Читают и проверяют подтверждённое серверное состояние. |
 | `assertSee(text)`, `assertDontSee(text)` | Проверяют текст серверного HTML с декодированными сущностями и нормализованными пробелами. |
+| `assertRedirect(url?)` | Проверяет переход. В `component.redirect` доступны `url`, `replace` и `external`. |
+| `assertFileDownloaded(name, content?, type?)` | Сравнивает имя, содержимое и MIME-тип. В `component.download.bytes` доступен `Buffer`. |
 | `assertRenderless()` | Проверяет отсутствие HTML в последнем ответе. `html` и `text` сохраняют предыдущую разметку. |
 | `assertStatus(code)` | Проверяет статус ответа. Ошибки валидации возвращают 422. Другие неуспешные запросы выбрасывают исключение. |
 | `assertHasErrors(...fields)`, `assertHasNoErrors()` | Проверяют наличие ошибок для полей или отсутствие ошибок. |
@@ -103,6 +106,20 @@ summary.assertState('received', 1).assertSee('Привет')
 Для собственных проверок доступны `html`, `text`, `status`, `errors` и `events`. Методы проверок возвращают экземпляр, поэтому их можно объединять в цепочки.
 
 Состояние считывается из контекста запроса внутри процесса. Даже если поле доступно только на сервере, тест может проверить его через `assertState()`. Метод `set()` принимает только поля, открытые для правок из браузера. Для статического компонента без интерактивных привязок доступны проверки HTML.
+
+## Сессия между монтированиями
+
+Передайте один `Map` через `cookies`, чтобы имитировать повторное открытие компонента в том же браузере. Без этого параметра каждое монтирование получает отдельный набор cookie. Метод `set()` отклоняет изменения заблокированных полей. Читать их можно через `assertState()`.
+
+```js
+const cookies = new Map()
+const page = await mountServerComponent('page_session', { url: '/session', cookies })
+await page.set('note', 'Проверка').call('save')
+page.assertState('saves', 1)
+
+const other = await mountServerComponent('page_preferences', { url: '/preferences', cookies })
+other.assertState('note', 'Проверка').assertState('saves', 1)
+```
 
 ## Что проверять в браузере
 

@@ -14,3 +14,8 @@ declare module '#server-action-clients' {
   }>
   export default clientModules
 }
+
+declare module '#server-session-islands' {
+  const names: Set<string>
+  export default names
+}

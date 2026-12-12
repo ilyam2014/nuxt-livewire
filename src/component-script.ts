@@ -8,17 +8,20 @@ interface Binding {
   declaration?: ts.VariableDeclaration
   handler?: FunctionValue
   isState?: boolean
+  isSession?: boolean
   isQuery?: boolean
   isUpload?: boolean
 }
 
 const vueAutoImports = new Set(['computed', 'isRef', 'reactive', 'ref', 'shallowReactive', 'shallowRef', 'toRef', 'toRefs', 'unref'])
 const expressionGlobals = new Set(['Array', 'Boolean', 'Date', 'Intl', 'JSON', 'Math', 'Number', 'Object', 'String', 'undefined'])
+export const effectNames = ['redirect', 'download']
 export const lifecycleNames = ['onInit', 'onHydrate', 'onStateUpdating', 'onStateUpdated', 'onRendering', 'on', 'dispatch']
 
 export function analyzeComponentScript(source: string, lang: string | undefined, isServerImport: (specifier: string) => boolean) {
   const file = ts.createSourceFile(`component.${lang ?? 'js'}`, source, ts.ScriptTarget.Latest, true)
   const bindings = new Map<string, Binding>()
+  const models = new Map<string, string>()
   const actionModes = new Map<string, { render: boolean, parallel: boolean }>()
   const exposedActions = new Set<string>()
   const serverValues = new Set<string>()
@@ -49,7 +52,7 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
           continue
         }
         if (initializer && ts.isCallExpression(initializer) && ts.isIdentifier(initializer.expression) &&
-          ['defineProps', 'withDefaults', 'defineModel'].includes(initializer.expression.text)) {
+          ['defineProps', 'withDefaults'].includes(initializer.expression.text)) {
           recordServerValue(name)
           continue
         }
@@ -57,9 +60,15 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
 
         const handler = ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer) ? initializer : undefined
         const call = ts.isCallExpression(initializer) && ts.isIdentifier(initializer.expression) ? initializer.expression.text : undefined
+        if (call === 'defineModel' && ts.isCallExpression(initializer)) {
+          const first = initializer.arguments[0]
+          const prop = first && ts.isStringLiteralLike(first) ? first.text : 'modelValue'
+          models.set(name.text, prop)
+        }
         bindings.set(name.text, {
           name, statement, declaration, handler,
-          isState: call === 'state' || call === 'urlState', isQuery: call === 'urlState', isUpload: call === 'upload',
+          isState: call === 'defineModel' || call === 'state' || call === 'lockedState' || call === 'sessionState' || call === 'urlState',
+          isSession: call === 'sessionState', isQuery: call === 'urlState', isUpload: call === 'upload',
         })
       }
     } else if (ts.isImportDeclaration(statement) && statement.importClause) {
@@ -78,6 +87,7 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
     }
   }
 
+  const hasSession = [...bindings.values()].some(binding => binding.isSession)
   const stateNames = new Set([...bindings].filter(([, binding]) => binding.isState).map(([name]) => name))
   const queryNames = new Set([...bindings].filter(([, binding]) => binding.isQuery).map(([name]) => name))
   const uploadNames = new Set([...bindings].filter(([, binding]) => binding.isUpload).map(([name]) => name))
@@ -130,7 +140,7 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
   }
   const clientScripts: Array<{ call: ts.CallExpression, callback: ts.ArrowFunction | ts.FunctionExpression }> = []
   function collectClientScripts(node: ts.Node) {
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && lifecycleNames.includes(node.expression.text) &&
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && (lifecycleNames.includes(node.expression.text) || effectNames.includes(node.expression.text)) &&
       !getChecker().getSymbolAtLocation(node.expression)) lifecycle.add(node.expression.text)
     if (ts.isCallExpression(node) && isClientScriptCall(node)) {
       const callback = node.arguments[0]
@@ -234,7 +244,7 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
     helpers: Set<string>,
     autoComponents: Map<string, string>,
   ) {
-    const publicState = new Set([...queryNames, ...[...fromTemplate].filter(name => stateNames.has(name))])
+    const publicState = new Set([...models.keys(), ...queryNames, ...[...fromTemplate].filter(name => stateNames.has(name))])
     const serverActions = new Set([...actionModes.keys(), ...[...exposedActions].filter(name => bindings.get(name)?.handler)])
     const checker = getChecker()
     const selected = new Set<Binding>()
@@ -413,6 +423,11 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
       if (ts.isVariableStatement(statement)) {
         for (const { name, initializer } of statement.declarationList.declarations) {
           if (!initializer || !ts.isIdentifier(name)) continue
+          // Vue must see defineModel() at the top level to compile its prop and ref.
+          if (models.has(name.text)) {
+            replace(statement.end, statement.end, `\n__serverActions.bindModel(${JSON.stringify(name.text)}, ${name.text})\n`)
+            continue
+          }
           const method = uploads.has(name.text) ? 'bindUpload' : publicState.has(name.text) ? 'bind' : undefined
           if (!method) continue
           const start = initializer.getStart(file)
@@ -428,7 +443,7 @@ export function analyzeComponentScript(source: string, lang: string | undefined,
       (Boolean(bindings.get(name)?.handler) || usesState(name) && canReplay(name))
   }
 
-  return { stateNames, queryNames, uploadNames, serverValues, componentImports, lifecycle, exposedActions, actionModes,
+  return { models, hasSession, stateNames, queryNames, uploadNames, serverValues, componentImports, lifecycle, exposedActions, actionModes,
     isHandler: (name: string) => Boolean(bindings.get(name)?.handler),
     hasBinding: (name: string) => bindings.has(name) || serverValues.has(name),
     usesState, isServerOnly(name: string) {

@@ -1,9 +1,12 @@
 import type { ValidationErrors } from '../action-state.js'
+import type { ActionEffects } from './effects.js'
 import type { ComponentEvent } from './lifecycle.js'
 import type { Inspection } from './inspection.js'
 
 export interface Snapshot {
   revision?: number
+  sessionId?: string
+  lockedKeys?: string[]
   parallel?: string[]
   values: string
   actions: string[]
@@ -43,6 +46,8 @@ export interface ActionRender {
   args: unknown[]
   files?: Map<string, File[]>
   next?: {
+    sessionChanges?: Record<string, string>
+    effects: ActionEffects
     skipRender: boolean
     refCalls: RefCall[]
     snapshot: Snapshot

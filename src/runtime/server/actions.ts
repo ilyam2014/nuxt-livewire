@@ -1,21 +1,27 @@
 import { createError, useNuxtApp, useRequestEvent } from 'nuxt/app'
 import { getCurrentInstance } from 'vue'
+import { stableIslandProps } from '../model-props.js'
 import { idleRequest, type ValidationErrors } from '../action-state.js'
+import { lockedFields } from '../composables/state.js'
 import { queryBindings } from '../composables/url-state.js'
 import { matchesQueryType, type QueryBinding } from '../query-state.js'
-import { stateScopes } from '../state-scope.js'
+import { stateScopes, type StateScope } from '../state-scope.js'
 import { componentRefs } from '../component-refs.js'
 import { rebaseState } from './parallel.js'
+import { createActionEffects } from './effects.js'
 import { createLifecycle } from './lifecycle.js'
 import { getInspector } from './inspection.js'
 import { actionRenderKey, type ActionRender, type ClientCall, type DraftChange, type RefCall } from './snapshots.js'
+import { resolveSession, persistSession } from './session.js'
 import { useSnapshotStorage } from './storage.js'
 import { FormValidationError, validate } from './validation.js'
 
 type ClientState = Record<string, { value: unknown }>
 
-export function useServerActions(deferChanges = false) {
+export function useServerActions(deferChanges = false, models: Record<string, string> = {}) {
   const lifecycle = createLifecycle()
+  const { effects, api: effectApi } = createActionEffects()
+  const api = { ...lifecycle.api, ...effectApi }
   const app = useNuxtApp()
   const event = useRequestEvent(app)
   const instance = getCurrentInstance()
@@ -32,9 +38,11 @@ export function useServerActions(deferChanges = false) {
   }
   if (!event || !instance || !island || !event.url.pathname.startsWith('/__nuxt_island/')) {
     return {
+      modelNames: undefined, bindModel() {},
+      lockedNames: undefined, hasSession: undefined, writableKeys: [], async restoreSession() {},
       refs, skipRender: false, parallelNames: undefined,
       id: undefined, name: undefined, island: undefined, clientState: undefined, validationErrors: undefined, queryState: undefined,
-      draft, errors, request: idleRequest, validate, queueClientCall, api: lifecycle.api, listenerNames: undefined, inspect: undefined,
+      draft, errors, request: idleRequest, validate, queueClientCall, api, listenerNames: undefined, inspect: undefined,
       bind: <T>(_name: string, value: T) => value,
       bindUpload: <T>(_name: string, value: T) => value,
       async finish() {
@@ -50,21 +58,38 @@ export function useServerActions(deferChanges = false) {
   Object.assign(errors, resume?.previous.errors)
   const id = resume?.id ?? crypto.randomUUID()
   const initial = resume ? JSON.parse(resume.previous.values) as unknown[] : []
-  const scope = {
+  const scope: StateScope = {
     initial,
     writers: [] as Array<(value: unknown) => void>,
     readers: [] as Array<() => unknown>,
     query: new URL(island.url ?? '/', 'http://localhost').searchParams,
   }
   stateScopes.set(instance, scope)
+  const locked = new Set<string>()
   const applied = new Set<string>()
   const uploadKeys = new Set<string>()
   const query = Object.create(null) as Record<string, QueryBinding>
 
   const component = {
+    writableKeys: [] as string[],
+    modelNames: Object.keys(models).length ? JSON.stringify(models) : undefined,
+    bindModel(name: string, value: { value: unknown }) {
+      const index = scope.readers.length
+      if (index < initial.length) value.value = initial[index]
+      scope.readers.push(() => value.value)
+      scope.writers.push(next => { value.value = next })
+      component.bind(name, value)
+    },
+    get lockedNames() { return locked.size ? JSON.stringify([...locked]) : undefined },
+    get hasSession() { return scope.session ? 'true' : undefined },
+    async restoreSession() {
+      const session = await resolveSession(event.context)
+      if (resume && session.id !== resume.previous.sessionId) throw createError({ status: 403 })
+      scope.session = { ...session, fields: new Map() }
+    },
     id, refs, skipRender: false, parallelNames: undefined as string | undefined,
     inspect: resume?.inspect ?? getInspector(event.context),
-    api: lifecycle.api,
+    api,
     get listenerNames() {
       if (lifecycle.listeners.size) return JSON.stringify([...lifecycle.listeners.keys()])
     },
@@ -83,6 +108,11 @@ export function useServerActions(deferChanges = false) {
     queueClientCall,
     clientState: undefined as string | undefined,
     bind<T extends { value: unknown }>(name: string, value: T): T {
+      if (lockedFields.has(value)) {
+        locked.add(name)
+        if (resume && Object.hasOwn(resume.changes, name)) throw createError({ status: 403 })
+        return value
+      }
       const binding = queryBindings.get(value)
       if (binding) query[name] = binding
       if (resume && Object.hasOwn(resume.changes, name)) {
@@ -102,9 +132,18 @@ export function useServerActions(deferChanges = false) {
     },
     async finish(handlers: Record<string, (...args: unknown[]) => unknown>, clientState: ClientState, liveKeys: string[] = [],
       modes: { parallel: string[], renderless: string[] } = { parallel: [], renderless: [] }) {
+      // A model change updates the existing child, while a different non-model
+      // prop still identifies a new island. Keep the actual fetch route private.
+      if (component.modelNames && island.props?.['data-livewire-models']) {
+        const input = stableIslandProps(island.props, models)
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(input)))
+        component.island = island.name + ':' + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+      }
       if (modes.parallel.length) component.parallelNames = JSON.stringify(modes.parallel)
       let revision = resume?.previous.revision ?? 0
-      const clientKeys = Object.keys(clientState)
+      const clientKeys = Object.keys(clientState).filter(key => !locked.has(key))
+      component.writableKeys = clientKeys
+      liveKeys = liveKeys.filter(key => !locked.has(key))
       const readClientState = () => JSON.stringify(Object.fromEntries(Object.entries(clientState).map(([key, field]) => [key, field.value])))
       let draftChanges: DraftChange[] = []
       const calls: ClientCall[] = []
@@ -123,6 +162,7 @@ export function useServerActions(deferChanges = false) {
           await app.runWithContext(lifecycle.hydrate.run)
           for (const [key, value] of Object.entries(resume.changes)) {
             const field = Object.hasOwn(clientState, key) ? clientState[key] : undefined
+            if (locked.has(key)) throw createError({ status: 403 })
             if (!field || (action === null && !liveKeys.includes(key))) throw createError({ status: 400 })
             if (applied.has(key)) continue
             const previous = field.value
@@ -140,6 +180,13 @@ export function useServerActions(deferChanges = false) {
         } catch (error) {
           if (!(error instanceof FormValidationError)) throw error
           validation = error.errors
+          // Keep the invalid draft in the browser. A later successful request
+          // must not inherit rejected session fields from the instance snapshot.
+          if (scope.session) {
+            for (const { index, before } of scope.session.fields.values()) {
+              scope.writers[index]!(JSON.parse(before))
+            }
+          }
           Object.assign(errors, error.errors)
           calls.length = 0
           refCalls.length = 0
@@ -153,6 +200,10 @@ export function useServerActions(deferChanges = false) {
             resume.conflict = true
             component.skipRender = true
             return
+          }
+          if (scope.session) {
+            const committed = JSON.parse(latest.values)
+            for (const field of scope.session.fields.values()) field.before = JSON.stringify(committed[field.index])
           }
           revision = latest.revision ?? 0
           for (const key of Object.keys(errors)) delete errors[key]
@@ -168,7 +219,17 @@ export function useServerActions(deferChanges = false) {
       for (const key of Object.keys(draft)) delete draft[key]
       Object.assign(draft, JSON.parse(renderedClientState))
       component.clientState = renderedClientState
+      const sessionChanges: Record<string, string> = Object.create(null)
+      if (scope.session) {
+        for (const [key, { index, before }] of scope.session.fields) {
+          const value = JSON.stringify(scope.readers[index]!())
+          if (value === undefined) throw new Error('sessionState requires a JSON value')
+          if (value !== before) sessionChanges[key] = value
+        }
+      }
       const snapshot = {
+        lockedKeys: [...locked],
+        sessionId: scope.session?.id,
         revision: resume ? revision + 1 : 0,
         parallel: modes.parallel,
         values: JSON.stringify(scope.readers.map(read => read())),
@@ -182,11 +243,12 @@ export function useServerActions(deferChanges = false) {
       event.res.headers.set('cache-control', 'no-store')
       if (resume) {
         resume.next = {
-          skipRender: component.skipRender, refCalls, snapshot, clientState: renderedClientState, draftChanges,
+          effects: validation ? {} : effects, sessionChanges, skipRender: component.skipRender, refCalls, snapshot, clientState: renderedClientState, draftChanges,
           clientCalls: calls, events: lifecycle.events, validationFailed: !!validation,
         }
-      } else if (snapshot.actions.length || snapshot.liveKeys.length) {
-        await useSnapshotStorage().create(id, { route, snapshot })
+      } else {
+        if (scope.session) await persistSession(scope.session.id, sessionChanges)
+        if (snapshot.actions.length || snapshot.liveKeys.length) await useSnapshotStorage().create(id, { route, snapshot })
       }
     },
   }

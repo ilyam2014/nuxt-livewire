@@ -10,6 +10,8 @@
           <NuxtLink to="/activity">Activity</NuxtLink>
           <NuxtLink to="/actions">Actions</NuxtLink>
           <NuxtLink to="/loading">Loading</NuxtLink>
+          <NuxtLink to="/session">Session</NuxtLink>
+          <NuxtLink to="/model">Model</NuxtLink>
         </nav>
       </div>
     </header>

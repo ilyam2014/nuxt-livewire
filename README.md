@@ -7,10 +7,13 @@
 [Документация](docs/README.md) · [Быстрый старт](docs/quickstart.md)
 
 - `state()` хранит состояние компонента. `$state` меняет черновик в браузере, а серверный экшн применяет изменения.
+- [`lockedState()` и `sessionState()`](docs/state.md) защищают поля от правок из браузера и сохраняют значения между переходами и перезагрузками.
 - [Хранилище снимков](docs/storage.md) поддерживает память процесса и Nitro Storage. Для нескольких процессов можно подключить общий Redis.
 - Именованные обработчики событий выполняются на сервере. `js()` запускает колбэк в браузере после экшна.
 - [Серверные хуки](docs/lifecycle.md) управляют инициализацией и обновлением состояния. [`dispatch()` и `on()`](docs/actions.md) связывают серверные компоненты на странице.
 - [`action()`](docs/actions.md) настраивает параллельный запуск и пропуск рендера. [`$refs`](docs/nesting.md) вызывает экшны дочерних серверных компонентов.
+- [`defineModel()`](docs/nesting.md) связывает дочерний серверный компонент с родителем через `v-model` и `v-model.live`.
+- [`redirect()` и `download()`](docs/actions.md) позволяют перейти на другую страницу или скачать файл после серверного экшна.
 - [`v-init`, `v-confirm`, `v-offline` и `v-ignore`](docs/directives.md) управляют запуском при монтировании, подтверждением, отображением без сети и сохранением DOM.
 - [`v-intersect` и `v-poll`](docs/directives.md) вызывают экшны при появлении элемента в окне браузера и по таймеру.
 - `$request` показывает состояние запроса. `$validate()` проверяет данные по схеме, а `$errors` содержит ошибки по полям.
@@ -26,10 +29,13 @@ An experimental Nuxt 5 module for interactive `.server.vue` components and pages
 [Documentation (Russian)](docs/README.md) · [Quickstart (Russian)](docs/quickstart.md)
 
 - `state()` holds component state. `$state` edits a browser draft that the next server action applies.
+- `lockedState()` prevents client writes. `sessionState()` persists values across navigation and reloads in the same browser session.
 - Snapshots use process memory by default. Configure Nitro Storage with Redis to share snapshots and locks across workers.
 - Named event handlers run on the server. `js()` runs a browser callback after the action.
 - Server hooks handle initialization and state updates. `dispatch()` and `on()` connect server components on the same page.
 - `action()` supports parallel execution and skipping renders. `$refs` calls actions on child server components.
+- `defineModel()` supports two-way bindings between server components with `v-model` and `v-model.live`.
+- Use `redirect()` to navigate or `download()` to send a file after a successful action.
 - `v-init`, `v-confirm`, `v-offline` and `v-ignore` handle initialization, confirmation, offline UI and DOM preservation.
 - `v-intersect` and `v-poll` trigger actions on viewport changes and at regular intervals.
 - `$request` exposes request status. `$validate()` validates input against a schema, and `$errors` holds field errors.

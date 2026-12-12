@@ -118,3 +118,39 @@ test('loading modes only transform registered server components and validate the
   }
   assert.equal(transform('<div><Other lazy /><img loading="lazy"></div>'), undefined)
 })
+
+test('redirect and download options reject unsupported URLs, file paths and excessive payloads', async () => {
+  const { createActionEffects } = await import('../src/runtime/server/effects.ts')
+  const { api, effects } = createActionEffects()
+  for (const url of ['//example.org', '/\\example.org', '/\n/example.org', 'https://example.org', 'javascript:alert(1)']) {
+    assert.throws(() => api.redirect(url), /application path/)
+  }
+  assert.throws(() => api.redirect('data:text/plain,abc', { external: true }))
+  api.redirect('https://example.org/order', { external: true })
+  assert.equal(effects.redirect.external, true)
+  for (const filename of ['../item', 'one\\two', '', 'x\ny']) assert.throws(() => api.download(filename, 'x'), /file name/)
+  assert.throws(() => api.download('file', 'content', 'text/plain\nOops'), /MIME/)
+  assert.throws(() => api.download('file', new Uint8Array(10 * 1024 * 1024 + 1)), /10 MiB/)
+  api.download('text.txt', 'Привет')
+  assert.equal(Buffer.from(effects.download.base64, 'base64').toString(), 'Привет')
+})
+
+test('server model bindings require a state path and a supported modifier', () => {
+  const plugin = serverEventPlugin(new Map([['Editor', 'Editor.server.vue']]), () => new Map(), new Map(), () => false)
+  const transform = binding => plugin.transform(`<script setup>const form = state({ title: '' })</script>
+    <template><div><Editor ${binding} /></div></template>`, 'Parent.server.vue')
+  assert.match(transform('v-model:title.live="form.title"').code, /data-livewire-models/)
+  assert.throws(() => transform('v-model="missing"'), /Bind a state/)
+  assert.throws(() => transform('v-model.number="form.title"'), /Bind a state/)
+})
+
+test('only two-way bindings are excluded from island identity', async () => {
+  const { stableIslandProps } = await import('../src/runtime/model-props.ts')
+  const metadata = JSON.stringify([{ name: 'modelValue', path: ['units'] }])
+  const props = { 'model-value': 3, title: 'Book', 'data-livewire-models': metadata }
+  const models = { modelValue: 'quantity', title: 'title' }
+  const original = stableIslandProps(props, models)
+  assert.deepEqual(stableIslandProps({ ...props, 'model-value': 4 }, models), original)
+  assert.notDeepEqual(stableIslandProps({ ...props, title: 'Pen' }, models), original)
+  assert.deepEqual(stableIslandProps(props, {}), Object.entries(props))
+})

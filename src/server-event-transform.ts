@@ -12,7 +12,7 @@ type ElementProp = ElementNode['props'][number]
 const modeledTags = new Set(['input', 'textarea', 'select'])
 const modelProps = new Set(['type', 'value', 'multiple', 'true-value', 'false-value'])
 const structuralDirectives = new Set(['if', 'else-if', 'else', 'for', 'once', 'memo'])
-const rootAttributes = ' :data-server-state="__serverActions.id" :data-server-component="__serverActions.name" :data-server-island="__serverActions.island" :data-client-state="__serverActions.clientState" :data-server-errors="__serverActions.validationErrors" :data-server-query="__serverActions.queryState" :data-server-listeners="__serverActions.listenerNames" :data-server-parallel="__serverActions.parallelNames"'
+const rootAttributes = ' :data-server-state="__serverActions.id" :data-server-component="__serverActions.name" :data-server-island="__serverActions.island" :data-client-state="__serverActions.clientState" :data-server-errors="__serverActions.validationErrors" :data-server-query="__serverActions.queryState" :data-server-listeners="__serverActions.listenerNames" :data-server-parallel="__serverActions.parallelNames" :data-server-locked="__serverActions.lockedNames" :data-server-models="__serverActions.modelNames" :data-server-session="__serverActions.hasSession"'
 
 function usesRequestContext(expression: string) {
   return /\$(?:request|errors)\b/.test(expression)
@@ -95,6 +95,7 @@ function transformVueLoaders(source: string, id: string, servers: Map<string, st
 }
 
 export const manifestId = '\0nuxt-livewire:client-actions'
+const sessionManifestId = '\0nuxt-livewire:session-islands'
 const clientModulePrefix = 'virtual:nuxt-livewire/client/'
 const resolvedClientPrefix = `\0${clientModulePrefix}`
 
@@ -112,6 +113,7 @@ export function serverEventPlugin(
     name: 'nuxt-livewire:server-events',
     enforce: 'pre' as const,
     resolveId(this: { resolve(id: string, importer: string, options: { skipSelf: boolean }): Promise<{ id: string } | null> }, id: string, importer?: string) {
+      if (id === '#server-session-islands') return sessionManifestId
       if (id === '#server-action-clients') return manifestId
       if (id.startsWith(clientModulePrefix)) return `\0${id}`
       if (id.startsWith('.') && importer?.startsWith(resolvedClientPrefix)) {
@@ -119,6 +121,16 @@ export function serverEventPlugin(
       }
     },
     async load(this: { addWatchFile(file: string): void }, id: string) {
+      if (id === sessionManifestId) {
+        const islands = await Promise.all([...components].map(async ([name, file]) => {
+          this.addWatchFile(file)
+          const source = await readFile(file, 'utf8')
+          if (!source.includes('sessionState')) return
+          const script = parse(source, { filename: file }).descriptor.scriptSetup
+          if (script && analyzeComponentScript(script.content, script.lang, () => false).hasSession) return name
+        }))
+        return `export default new Set(${JSON.stringify(islands.filter(Boolean))})`
+      }
       if (id === manifestId) {
         const modules = [...components, ...getServerPages()].map(([name, file], index) => ({ name, index, id: clientModulePrefix + Buffer.from(file).toString('base64url') }))
         const imports = modules.map(({ index, id }) => `import client${index} from ${JSON.stringify(id)}`)
@@ -178,9 +190,35 @@ function processComponent(
   let hasRef = false
   const textBindings: Array<{ start: number, end: number, key: string, path: string }> = []
 
+  function serverModels(node: ElementNode, scope: Set<string>) {
+    const models = new Map<ElementProp, { name: string, expression: string }>()
+    const bindings: string[] = []
+    for (const prop of node.props) {
+      if (prop.type !== 7 || prop.name !== 'model') continue
+      const path = prop.exp?.type === 4 && modelStatePath(prop.exp.content)
+      const modifiers = prop.modifiers.map(mod => mod.content)
+      if (!path || scope.has(path.name) || !analysis.stateNames.has(path.name) ||
+        (prop.arg && (prop.arg.type !== 4 || !prop.arg.isStatic)) || modifiers.some(mod => mod !== 'live')) {
+        throw new Error(`${id}: invalid ${prop.loc.source}. Bind a state field or path with v-model or v-model.live`)
+      }
+      const name = prop.arg ? camelize(prop.arg.content) : 'modelValue'
+      if (!/^[a-zA-Z_$][\w$]*$/.test(name)) throw new Error(`${id}: invalid model name`)
+      const live = modifiers.includes('live')
+      fromTemplate.add(path.name)
+      if (live) liveKeys.add(path.name)
+      bindings.push(`{ name: "${name}", path: ${path.clientPath}, live: ${live} }`)
+      models.set(prop, { name, expression: path.serverExpression })
+    }
+    const meta = bindings.length ? `JSON.stringify([${bindings.join(', ')}])` : ''
+    return { models, meta }
+  }
+
   function addChild(node: ElementNode, path: string, scope: Set<string>, loader?: ReturnType<typeof loadingComponent>) {
+    const model = loader && serverModels(node, scope)
     const tag = loader ? 'LivewireLoad' : node.tag
     const attribute = (prop: ElementProp) => {
+      const binding = model?.models.get(prop)
+      if (binding) return `:${binding.name}='${escapeAttribute(binding.expression)}'`
       if (loader && prop === loader.marker) return loader.attributes
       if (loader && templatePropName(prop) === 'ref') return prop.loc.source.replace('ref', 'data-server-ref')
       return prop.loc.source
@@ -195,7 +233,8 @@ function processComponent(
       child.props.some(prop => prop.type === 7 && prop.name === 'slot' && prop.arg?.type === 4 && prop.arg.isStatic && prop.arg.content === 'fallback')) : undefined
     const body = node.children.map(child => child === fallback ? '' : child.loc.source).join('')
     const attributes = props.map(prop => ` ${attribute(prop)}`).join('')
-    const template = `<${tag}${attributes}>${body}</${tag}>`
+    const metadata = model?.meta ? ` :data-livewire-models='${escapeAttribute(model.meta)}'` : ''
+    const template = `<${tag}${attributes}${metadata}>${body}</${tag}>`
     const captured = new Map<string, string>()
 
     function capture(expression: string) {
@@ -212,6 +251,8 @@ function processComponent(
     }
 
     const clientAttributes = props.map(prop => {
+      const binding = model?.models.get(prop)
+      if (binding) return ` :${binding.name}="${capture(binding.expression)}"`
       if (prop.type !== 7 || prop.name !== 'bind' || prop.exp?.type !== 4) return ` ${attribute(prop)}`
 
       const expression = prop.exp.content
@@ -224,7 +265,8 @@ function processComponent(
       const prefix = loader && templatePropName(prop) === 'ref' ? directive.replace('ref', 'data-server-ref') : directive
       return ` ${prefix}${name}${suffix}`
     }).join('')
-    const compiled = compileChildTemplate(`<${tag}${clientAttributes}>${body}</${tag}>`, index, id, lang,
+    const clientMeta = model?.meta ? ` :data-livewire-models="${capture(model.meta)}"` : ''
+    const compiled = compileChildTemplate(`<${tag}${clientAttributes}${clientMeta}>${body}</${tag}>`, index, id, lang,
       components.keys(), (name, expression) => {
         if (!isClientBinding(name) && !name.startsWith('__livewireChildProp')) return capture(expression)
       })
@@ -319,6 +361,13 @@ function processComponent(
           if (!path) throw new Error(`${id}: missing LivewireLoad component`)
           addChild(node, path, scope, loader)
           continue
+        }
+        if (serverComponents.has(name) && hasDirective(node, 'model')) {
+          const { models, meta } = serverModels(node, scope)
+          for (const [prop, binding] of models) {
+            output.overwrite(prop.loc.start.offset, prop.loc.end.offset, `:${binding.name}='${escapeAttribute(binding.expression)}'`)
+          }
+          output.appendLeft(node.loc.start.offset + node.tag.length + 1, ` :data-livewire-models='${escapeAttribute(meta)}'`)
         }
         const ref = node.props.find(prop => templatePropName(prop) === 'ref')
         if (ref && (serverComponents.has(name) || analysis.componentImports.get(name)?.endsWith('.server.vue'))) {
@@ -475,7 +524,7 @@ function processComponent(
   }
 
   visit(roots)
-  if (!ignored && !hasRef && !analysis.actionModes.size && !analysis.exposedActions.size && !renders.length &&
+  if (!analysis.models.size && !analysis.hasSession && !ignored && !hasRef && !analysis.actionModes.size && !analysis.exposedActions.size && !renders.length &&
       !fromTemplate.size && !listRegions.length && !children.length && !analysis.queryNames.size && !analysis.lifecycle.size) return
 
   const listOutput = output.clone()
@@ -519,8 +568,10 @@ function processComponent(
   const publicState = [...client.publicState].map(name => `[${JSON.stringify(name)}]: ${name}`).join(', ')
   const lifecycle = [...analysis.lifecycle]
   const deferChanges = lifecycle.some(name => name === 'onHydrate' || name.startsWith('onState'))
+  const models = Object.fromEntries([...analysis.models].map(([key, prop]) => [camelize(prop), key]))
+  const restore = analysis.hasSession ? 'await __serverActions.restoreSession()\n' : ''
   const registrations = lifecycle.length ? `const { ${lifecycle.join(', ')} } = __serverActions.api\n` : ''
-  output.appendLeft(scriptStart, `\nimport { useServerActions as __useServerActions } from '#server-action-runtime'\nconst __serverActions = __useServerActions(${deferChanges})\nconst $state = __serverActions.draft\nconst $refs = __serverActions.refs\nconst $request = __serverActions.request\nconst $errors = __serverActions.errors\nconst $validate = __serverActions.validate\n${registrations}`)
+  output.appendLeft(scriptStart, `\nimport { useServerActions as __useServerActions } from '#server-action-runtime'\nconst __serverActions = __useServerActions(${deferChanges}, ${JSON.stringify(models)})\nconst $state = __serverActions.draft\nconst $refs = __serverActions.refs\nconst $request = __serverActions.request\nconst $errors = __serverActions.errors\nconst $validate = __serverActions.validate\n${restore}${registrations}`)
   const modes = {
     parallel: [...analysis.actionModes].filter(([, options]) => options.parallel).map(([name]) => name),
     renderless: [...analysis.actionModes].filter(([, options]) => !options.render).map(([name]) => name),
@@ -532,7 +583,7 @@ function processComponent(
   }
   const fields = [...analysis.stateNames].map(name => `[${JSON.stringify(name)}]: ${name}.value`).join(', ')
   output.appendLeft(script.loc.end.offset, `\nawait __serverActions.finish({ ${bindings.join(', ')} }, { ${publicState} }, ${JSON.stringify([...liveKeys])}, ${JSON.stringify(modes)})\n` +
-    `__serverActions.inspect?.({ name: __serverActions.name, id: __serverActions.id, state: { ${fields} }, clientKeys: ${JSON.stringify([...client.publicState])}, parallel: ${JSON.stringify(modes.parallel)} })\n`)
+    `__serverActions.inspect?.({ name: __serverActions.name, id: __serverActions.id, state: { ${fields} }, clientKeys: __serverActions.writableKeys, parallel: ${JSON.stringify(modes.parallel)} })\n`)
 
   return { server: { code: output.toString(), map: output.generateMap({ hires: true }) }, client: client.code }
 }

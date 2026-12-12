@@ -2,7 +2,7 @@ import { isBuiltin } from 'node:module'
 import { dirname, isAbsolute, relative, resolve as resolvePath, sep } from 'node:path'
 import { addComponent, addImports, addPlugin, addServerHandler, addTypeTemplate, addVitePlugin, createResolver, defineNuxtModule, resolveAlias } from '@nuxt/kit'
 import { manifestId, serverEventPlugin } from './server-event-transform.ts'
-import { lifecycleNames } from './component-script.ts'
+import { effectNames, lifecycleNames } from './component-script.ts'
 import { snapshotDefaults, validateSnapshotOptions } from './runtime/server/snapshot-storage.ts'
 import type { SnapshotOptions } from './runtime/server/snapshot-storage.js'
 
@@ -21,6 +21,8 @@ export default defineNuxtModule<ModuleOptions>({
     addComponent({ name: 'LivewireLoad', filePath: resolve(runtimeDir, 'LivewireLoad.vue') })
     addImports([
       { name: 'state', from: resolve(runtimeDir, 'composables/state') },
+      { name: 'lockedState', from: resolve(runtimeDir, 'composables/state') },
+      { name: 'sessionState', from: resolve(runtimeDir, 'composables/state') },
       { name: 'urlState', from: resolve(runtimeDir, 'composables/url-state') },
       { name: 'paginate', from: resolve(runtimeDir, 'composables/paginate') },
       { name: 'upload', from: resolve(runtimeDir, 'composables/upload') },
@@ -91,6 +93,8 @@ export default defineNuxtModule<ModuleOptions>({
         `import type { RequestState, ValidationErrors } from ${JSON.stringify(resolve(runtimeDir, 'action-state'))}`,
         `import type { validate } from ${JSON.stringify(resolve(runtimeDir, 'server/validation'))}`,
         `import type { createLifecycle } from ${JSON.stringify(resolve(runtimeDir, 'server/lifecycle'))}`,
+        `import type { createActionEffects } from ${JSON.stringify(resolve(runtimeDir, 'server/effects'))}`,
+        ...effectNames.map(name => `declare global { const ${name}: ReturnType<typeof createActionEffects>['api']['${name}'] }`),
         ...lifecycleNames.map(name => `declare global { const ${name}: ReturnType<typeof createLifecycle>['api']['${name}'] }`),
         'declare global { function action<T extends (...args: any[]) => unknown>(handler: T, options?: { render?: boolean; parallel?: boolean }): T }',
         'declare global { const $refs: Record<string, any> }',
@@ -106,6 +110,7 @@ export default defineNuxtModule<ModuleOptions>({
       src: resolve(runtimeDir, 'client-modules.d.ts'),
     })
     addPlugin({ src: resolve(runtimeDir, 'server-actions.client.ts'), mode: 'client' })
+    addServerHandler({ middleware: true, handler: { nitro3: resolve(runtimeDir, 'server/session-middleware.ts') } })
     addServerHandler({
       route: '/api/_server-action',
       method: 'post',

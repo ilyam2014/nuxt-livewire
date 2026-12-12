@@ -3,12 +3,21 @@ let nextInstance = 0
 </script>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onBeforeUpdate, onMounted, ref, useAttrs } from 'vue'
+import { onBeforeUnmount, onBeforeUpdate, onMounted, onServerPrefetch, ref, useAttrs } from 'vue'
+import { useRequestEvent } from 'nuxt/app'
+import sessionIslands from '#server-session-islands'
 import { NuxtIsland } from '#components'
+import { stableIslandProps } from './model-props.js'
 
 defineOptions({ inheritAttrs: false })
 type IslandName = InstanceType<typeof NuxtIsland>['$props']['name']
 const props = defineProps<{ livewireName: IslandName, livewireMode: 'lazy' | 'defer' }>()
+// Establish one cookie on the HTML response before parallel lazy requests start.
+if (import.meta.server && sessionIslands.has(props.livewireName)) {
+  const event = useRequestEvent()
+  const resolve = event && Reflect.get(event.context, Symbol.for('nuxt-livewire.resolve-session'))
+  if (resolve) onServerPrefetch(() => resolve())
+}
 const attrs = useAttrs()
 const host = ref<HTMLElement>()
 const ready = ref(false)
@@ -16,6 +25,7 @@ const requestKey = ref('')
 let frame = 0
 let observer: IntersectionObserver | undefined
 let previousInput: string
+let islandProps: Record<string, unknown>
 
 // Nuxt caches island HTML by name, context and props. Returning to an earlier
 // set of props must not revive its original HTML with an already edited snapshot.
@@ -24,9 +34,11 @@ function renew() {
 }
 
 onBeforeUpdate(() => {
-  const input = JSON.stringify([props.livewireName, attrs])
+  // Model values belong to the connected drafts after the first mount.
+  const input = JSON.stringify([props.livewireName, stableIslandProps(attrs)])
   if (input === previousInput) return
   previousInput = input
+  islandProps = { ...attrs }
   renew()
 })
 
@@ -60,7 +72,7 @@ onBeforeUnmount(() => {
       <NuxtIsland
         :name="livewireName"
         :context="{ livewire: requestKey }"
-        :props="{ ...attrs }"
+        :props="islandProps"
       >
         <template #fallback="{ error }">
           <button v-if="error" type="button" @click="renew">Retry</button>

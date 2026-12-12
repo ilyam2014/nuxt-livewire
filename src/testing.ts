@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { parseFragment, type DefaultTreeAdapterMap } from 'parse5'
 import { encodeAction } from './runtime/encode-action.js'
 import { inspectKey, type Inspection } from './runtime/server/inspection.js'
+import type { ActionEffects } from './runtime/server/effects.js'
 import type { ComponentEvent } from './runtime/server/lifecycle.js'
 import type { ValidationErrors } from './runtime/action-state.js'
 
@@ -18,9 +19,11 @@ export interface MountOptions {
   url?: string
   baseURL?: string
   headers?: HeadersInit
+  /** Pass the same jar to multiple mounts to simulate a browser session. */
+  cookies?: Map<string, string>
 }
 
-interface Result {
+interface Result extends ActionEffects {
   html: string
   revision: number
   rendered: boolean
@@ -53,9 +56,14 @@ async function loadApp(rootDir: string) {
 export async function mountServerComponent(name: string, options: MountOptions = {}) {
   const { app, getIslandHash, serializeIslandProps } = await loadApp(resolve(options.rootDir ?? '.'))
   const base = (options.baseURL ?? '/').replace(/\/$/, '')
+  const cookies = options.cookies ?? new Map<string, string>()
   const send: Send = async (path, init, operation = 'mount') => {
     const headers = new Headers(options.headers)
     new Headers(init?.headers).forEach((value, key) => headers.set(key, value))
+    if (cookies.size) {
+      const pairs = [...cookies].map(([key, value]) => `${key}=${value}`)
+      headers.set('cookie', [...pairs, headers.get('cookie')].filter(Boolean).join('; '))
+    }
     let inspection: Inspection | undefined
     const request = new Request(`http://localhost${base}${path}`, { ...init, headers })
     const response: Response = await app.fetch(Object.assign(request, {
@@ -68,11 +76,16 @@ export async function mountServerComponent(name: string, options: MountOptions =
         },
       },
     }))
+    for (const line of response.headers.getSetCookie()) {
+      const pair = line.split(';', 1)[0]!
+      const split = pair.indexOf('=')
+      if (split > 0) cookies.set(pair.slice(0, split), pair.slice(split + 1))
+    }
     const status = response.status
     if (!response.ok && status !== 422) throw new Error(`${name}.${operation} failed with HTTP ${status}`)
-    const { html, revision = 0, errors = {}, events = [] } = await response.json() as Result
+    const { html, redirect, download, revision = 0, errors = {}, events = [] } = await response.json() as Result
     if (!init) assert.equal(typeof html, 'string', `Missing HTML for ${name}`)
-    return { html: html ?? '', revision, rendered: typeof html === 'string', status, inspection, errors, events }
+    return { redirect, download, html: html ?? '', revision, rendered: typeof html === 'string', status, inspection, errors, events }
   }
   const props = serializeIslandProps(options.props)
   const context: Record<string, string> = options.url ? { url: options.url } : {}
@@ -114,6 +127,11 @@ export class ServerComponentTest {
   get html() { return this.result.html }
   get status() { return this.result.status }
   get errors() { return this.result.errors }
+  get redirect() { return this.result.redirect }
+  get download() {
+    const file = this.result.download
+    if (file) return { name: file.name, type: file.type, bytes: Buffer.from(file.base64, 'base64') }
+  }
   get events() { return this.result.events }
   get text() { return textContent(parseFragment(this.html)).replace(/\s+/g, ' ').trim() }
 
@@ -204,6 +222,21 @@ export class ServerComponentTest {
   /** Deliver an incoming event to this component's registered listeners. */
   dispatch(name: string, ...args: unknown[]) {
     return this.request(`@event:${name}`, args, { background: true })
+  }
+
+  assertRedirect(url?: string) {
+    assert.ok(this.redirect, `Expected ${this.name} to redirect`)
+    if (url !== undefined) assert.equal(this.redirect.url, url)
+    return this
+  }
+
+  assertFileDownloaded(name: string, content?: string | Uint8Array, type?: string) {
+    const file = this.download
+    assert.ok(file, `Expected ${this.name} to download a file`)
+    assert.equal(file.name, name)
+    if (type !== undefined) assert.equal(file.type, type)
+    if (content !== undefined) assert.deepEqual(file.bytes, Buffer.from(content))
+    return this
   }
 
   assertRenderless() {

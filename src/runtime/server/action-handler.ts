@@ -3,6 +3,7 @@ import { createError, defineHandler, useRuntimeConfig } from 'nuxt/server'
 import { getInspector } from './inspection.js'
 import { readActionBody } from './request-body.js'
 import { actionRenderKey, type ActionRender } from './snapshots.js'
+import { persistSession, resolveSession, sessionResolver } from './session.js'
 import { useSnapshotStorage } from './storage.js'
 
 export default defineHandler(async (event) => {
@@ -27,6 +28,8 @@ export default defineHandler(async (event) => {
   const baseURL = base.startsWith('/') ? base.replace(/\/$/, '') : ''
   const parallel = body?.parallel === true
   const result = await useSnapshotStorage().update(id, async ({ route, snapshot }, acquire) => {
+    if (snapshot.sessionId && (await resolveSession(event.context)).id !== snapshot.sessionId) throw createError({ status: 403 })
+    if (snapshot.lockedKeys?.some(key => Object.hasOwn(changes, key))) throw createError({ status: 403 })
     const allowedParallel = action !== null && !!snapshot.parallel?.includes(action)
     if (parallel !== allowedParallel || (parallel && (files.size || Object.keys(changes).length))) {
       throw createError({ status: 400 })
@@ -47,6 +50,7 @@ export default defineHandler(async (event) => {
     const response = await serverFetch(baseURL + route, { headers }, {
       nuxt: { '~internal': true },
       [actionRenderKey]: render,
+      [sessionResolver]: Reflect.get(event.context, sessionResolver),
     })
     if (render.conflict) throw createError({ status: 409 })
     if (!response.ok) throw createError({ status: response.status })
@@ -58,9 +62,13 @@ export default defineHandler(async (event) => {
 
   if (!result) throw createError({ status: 404 })
   if (result === 'busy') throw createError({ status: 409 })
+  if (result.snapshot.sessionId && result.sessionChanges && !result.validationFailed) {
+    await persistSession(result.snapshot.sessionId, result.sessionChanges)
+  }
   for (const cookie of result.cookies) event.res.headers.append('set-cookie', cookie)
   if (result.validationFailed) event.res.status = 422
   return {
+    ...result.effects,
     revision: result.snapshot.revision, refCalls: result.refCalls,
     html: result.html, clientState: JSON.parse(result.clientState), errors: result.snapshot.errors,
     draftChanges: result.draftChanges, clientCalls: result.clientCalls, events: result.events,

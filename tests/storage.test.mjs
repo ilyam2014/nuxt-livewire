@@ -4,7 +4,7 @@ import { createStorage } from 'unstorage'
 import memory from 'unstorage/drivers/memory'
 import redis from 'unstorage/drivers/redis'
 import {
-  memorySnapshotStorage, nitroSnapshotStorage, snapshotDefaults, validateSnapshotOptions,
+  memorySnapshotStorage, nitroSnapshotStorage, sessionStorage, snapshotDefaults, validateSnapshotOptions,
 } from '../src/runtime/server/snapshot-storage.ts'
 
 const initial = {
@@ -30,6 +30,22 @@ for (const name of ['memory', 'nitro']) {
     t.after(() => kv.dispose())
     return nitroSnapshotStorage(kv, snapshotDefaults)
   }
+
+  test(`${name}: sessions merge changes under a lock and have a separate sliding expiration`, async t => {
+    const kv = name === 'nitro' ? mounted(memory()) : undefined
+    if (kv) t.after(() => kv.dispose())
+    let time = Date.now()
+    t.mock.method(Date, 'now', () => time)
+    const sessions = sessionStorage({ ...snapshotDefaults, ttl: 1, sessionTtl: 10 }, kv)
+    await sessions.create('a')
+    await Promise.all([sessions.patch('a', { first: '1' }), sessions.patch('a', { second: '2' })])
+    time += 9000
+    assert.deepEqual(await sessions.patch('a'), { first: '1', second: '2' })
+    time += 9000
+    assert.deepEqual(await sessions.patch('a', { first: '3' }), { first: '3', second: '2' })
+    time += 10000
+    assert.equal(await sessions.patch('a', { first: '4' }), undefined)
+  })
 
   test(`${name}: successful updates refresh TTL and expired data is never applied`, async t => {
     let time = Date.now()
@@ -73,7 +89,7 @@ test('memory evicts least recently saved entries and skips active actions', asyn
 })
 
 test('invalid settings and missing mounts fail instead of silently using local storage', () => {
-  for (const invalid of [{ ttl: 0 }, { lockTtl: -1 }, { maxEntries: 1.5 }, { storage: 'unknown' }, { mount: '../other' }]) {
+  for (const invalid of [{ ttl: 0 }, { sessionTtl: 0 }, { lockTtl: -1 }, { maxEntries: 1.5 }, { storage: 'unknown' }, { mount: '../other' }]) {
     assert.throws(() => validateSnapshotOptions({ ...snapshotDefaults, ...invalid }), /livewire\./)
   }
   assert.throws(() => nitroSnapshotStorage(createStorage(), snapshotDefaults), /Missing Nitro KV mount/)
@@ -93,6 +109,12 @@ if (process.env.LIVEWIRE_TEST_REDIS_URL) {
       try { await client.del(key, lock) }
       finally { await Promise.all([first.dispose(), second.dispose()]) }
     })
+    const sessions = sessionStorage(snapshotDefaults, first)
+    const otherSessions = sessionStorage(snapshotDefaults, second)
+    await sessions.create(id)
+    await Promise.all([sessions.patch(id, { a: '1' }), otherSessions.patch(id, { b: '2' })])
+    assert.deepEqual(await sessions.patch(id), { a: '1', b: '2' })
+    await client.del(base + ':nuxt-livewire:session:v1:{' + id + '}')
     const a = nitroSnapshotStorage(first, snapshotDefaults)
     const b = nitroSnapshotStorage(second, snapshotDefaults)
     await a.create(id, initial)

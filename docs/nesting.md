@@ -84,6 +84,59 @@ function increment() {
 
 Когда пользователь нажимает кнопку, экшн применяет черновик и сервер заново вычисляет пропсы `EntrySummary`. Так рядом с живым превью можно выводить последнее значение, полученное сервером.
 
+## Двусторонний v-model
+
+В родительском `.server.vue` привяжите поле состояния к серверному компоненту, зарегистрированному Nuxt. Пример использует автоподключение `LineEditor` из `app/components/LineEditor.server.vue`.
+
+```vue
+<script setup lang="ts">
+const order = state({ title: 'Тетрадь', units: 2 })
+const summary = state('')
+
+function save() {
+  summary.value = `${order.value.title} × ${order.value.units}`
+}
+</script>
+
+<template>
+  <main>
+    <LineEditor v-model.live="order.units" v-model:title="order.title" />
+    <button @click="save">Сохранить</button>
+    <p>{{ summary }}</p>
+  </main>
+</template>
+```
+
+В дочернем компоненте объявите модели через `defineModel()`. Модель без имени получает `modelValue`, а `defineModel('title')` соответствует `v-model:title`.
+
+```vue
+<!-- app/components/LineEditor.server.vue -->
+<script setup lang="ts">
+const quantity = defineModel<number>({ default: 1 })
+const title = defineModel<string>('title', { default: '' })
+
+function add() {
+  quantity.value++
+}
+</script>
+
+<template>
+  <section>
+    <input v-model="title">
+    <input v-model.number="quantity" type="number">
+    <button @click="add">Добавить единицу</button>
+  </section>
+</template>
+```
+
+Черновики связаны в обе стороны. Если дочерний экшн `add` изменит количество, родитель получит новое значение. Если родитель сбросит `order`, поля редактора обновятся с сохранением его собственного состояния.
+
+- С обычным `v-model` правка попадёт на сервер при следующем экшне соответствующего компонента.
+- С `v-model.live` изменение из дочернего компонента автоматически синхронизирует указанный путь с сервером родителя. В примере изменение количества оставит несохранённое название в черновике до нажатия «Сохранить».
+- Для серверной привязки используйте поле или путь в состоянии, статическое имя модели и при необходимости `.live`. Модификаторы ввода вроде `.number` указывайте на самом поле. Заблокированные поля не поддерживают двустороннюю связь.
+
+Для `lazy` и `defer` связь устанавливается после появления дочернего компонента. Оставьте на его корневом элементе унаследованные атрибуты Vue, включая `data-livewire-models`.
+
 ## Отложенная загрузка
 
 Укажите на зарегистрированном серверном компоненте один атрибут без значения. Он работает в обычном `.vue` и в `.server.vue`. Без атрибута Nuxt сразу рендерит дочерний компонент.

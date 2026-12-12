@@ -1,9 +1,11 @@
-import { defineNuxtPlugin, useRuntimeConfig } from 'nuxt/app'
-import { computed, createStaticVNode, defineComponent, h, hydrate, isRef, patchProp, reactive, render as renderVue, shallowReactive, shallowReadonly, shallowRef, Suspense, toDisplayString, unref, watchEffect } from 'vue'
+import { defineNuxtPlugin, useRouter, useRuntimeConfig } from 'nuxt/app'
+import { computed, createStaticVNode, defineComponent, h, hydrate, isRef, patchProp, reactive, readonly, render as renderVue, shallowReactive, shallowReadonly, shallowRef, Suspense, toDisplayString, unref, watchEffect } from 'vue'
 import clientModules from '#server-action-clients'
+import { linkModels, modelSelector } from './component-model.client.js'
 import { componentRefs } from './component-refs.js'
 import { idleRequest, type ValidationErrors } from './action-state.js'
 import { bindAutomaticActions } from './automatic-actions.client.js'
+import type { ActionEffects, Download } from './server/effects.js'
 import type { ComponentEvent } from './server/lifecycle.js'
 import { applyOffline, confirmEvent } from './directives.client.js'
 import { snapshotEventArguments } from './event-arguments.client.js'
@@ -23,6 +25,21 @@ const defaultLiveDelay = 150
 type State = Record<string, unknown>
 type Client = ReturnType<(typeof clientModules)[string]>
 type PendingLiveUpdate = { key: string, path: ModelPath, timer: number }
+
+function saveDownload({ name, type, base64 }: Download) {
+  const bytes = Uint8Array.from(atob(base64), char => char.charCodeAt(0))
+  const url = URL.createObjectURL(new Blob([bytes], { type }))
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = name
+  document.body.appendChild(anchor)
+  try {
+    anchor.click()
+  } finally {
+    anchor.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 30000)
+  }
+}
 
 function snapshotState(state: State) {
   return new Map(Object.entries(state).map(([key, value]) => [key, JSON.stringify(value)]))
@@ -45,7 +62,20 @@ function createInstance(root: HTMLElement, id: string, onWrite: (path: ModelPath
   const initialState = JSON.parse(root.dataset.clientState ?? '{}') as State
   const baseline = shallowRef(snapshotState(initialState))
   const state = reactive(Object.assign(Object.create(null) as State, initialState))
-  const serverState = trackServerWrites(state, onWrite)
+  const locked = new Set<string>(JSON.parse(root.dataset.serverLocked ?? '[]'))
+  // Only the response reconciler writes locked values. Protect nested objects too.
+  const isLocked = (key: PropertyKey) => typeof key === 'string' && locked.has(key)
+  const draft = locked.size ? new Proxy(state, {
+    get(target, key) {
+      const value = Reflect.get(target, key)
+      return isLocked(key) && value && typeof value === 'object' ? readonly(value) : value
+    },
+    set: (target, key, value) => isLocked(key) || Reflect.set(target, key, value),
+    deleteProperty: (target, key) => isLocked(key) || Reflect.deleteProperty(target, key),
+  }) : state
+  const serverState = trackServerWrites(draft, path => {
+    if (!locked.has(path[0])) onWrite(path)
+  })
   const element = shallowRef(new WeakRef(root))
   const errors = shallowRef(JSON.parse(root.dataset.serverErrors ?? '{}') as ValidationErrors)
   const files = shallowReactive(new Map<string, File[]>())
@@ -66,7 +96,7 @@ function createInstance(root: HTMLElement, id: string, onWrite: (path: ModelPath
     parallel: new Set<string>(JSON.parse(root.dataset.serverParallel ?? '[]')),
     active: new Map<symbol, string | null>(),
     revision: 0, htmlRevision: 0,
-    id, state, serverState, baseline, element, client: undefined as Client | undefined, pending: Promise.resolve(),
+    id, state, draft, locked, serverState, baseline, element, client: undefined as Client | undefined, pending: Promise.resolve(),
     request, requestView: shallowReadonly(request), errors, files,
     query: JSON.parse(root.dataset.serverQuery ?? '{}') as Record<string, QueryBinding>,
     liveUpdates: new Map<string, PendingLiveUpdate>(),
@@ -86,7 +116,7 @@ function eventContext(scope: State, instance: Instance, bindings: State) {
     get(_target, key) {
       if (typeof key !== 'string') return
       if (key === '$refs') return instance.refs
-      if (key === '$state') return state
+      if (key === '$state') return instance.draft
       if (key === '$request') return requestView
       if (key === '$errors') return errors.value
       if (Object.hasOwn(scope, key)) return scope[key]
@@ -110,6 +140,15 @@ function eventContext(scope: State, instance: Instance, bindings: State) {
 }
 
 export default defineNuxtPlugin((app) => {
+  // Nuxt can reuse prefetched island HTML on navigation, including a previous
+  // session value. Reload only the islands that depend on the session.
+  function invalidateSessionIslands() {
+    for (const [key, data] of Object.entries(app.payload.data)) {
+      if (typeof data?.html === 'string' && data.html.includes('data-server-session="true"')) delete app.payload.data[key]
+    }
+  }
+  const router = useRouter()
+  router.beforeEach(invalidateSessionIslands)
   const endpoint = `${useRuntimeConfig().app.baseURL.replace(/\/$/, '')}/api/_server-action`
   const offline = shallowRef(!navigator.onLine)
   window.addEventListener('offline', () => { offline.value = true })
@@ -146,7 +185,7 @@ export default defineNuxtPlugin((app) => {
     const createClient = name && Object.hasOwn(clientModules, name) ? clientModules[name] : undefined
     if (!instance.client && createClient) {
       app.runWithContext(() => {
-        instance.client = createClient(instance.state, (action, args) => dispatch(instance, action, args), instance.serverState, instance.refs)
+        instance.client = createClient(instance.draft, (action, args) => dispatch(instance, action, args), instance.serverState, instance.refs)
       })
     }
     return instance
@@ -208,7 +247,7 @@ export default defineNuxtPlugin((app) => {
       const keys = [...previous.keys()]
       const changes = update ? collectLiveChanges(current.state, previous, [update.path])
         : background ? {} : Object.fromEntries(keys
-            .filter(key => JSON.stringify(current.state[key]) !== previous.get(key))
+            .filter(key => !current.locked.has(key) && JSON.stringify(current.state[key]) !== previous.get(key))
             .map(key => [key, current.state[key]]))
       if (action === null && Object.keys(changes).length === 0) return
 
@@ -227,13 +266,17 @@ export default defineNuxtPlugin((app) => {
         current.request.error = 'Select up to 10 files with a combined size of at most 10 MiB.'
         return
       }
+      if (response.status === 403 && current.element.value.deref()?.hasAttribute('data-server-session')) {
+        current.request.error = 'Session unavailable or update forbidden. Reload the page.'
+        return
+      }
       if (response.status === 409) {
         current.request.error = 'Concurrent update conflict. Please try again.'
         return
       }
       if (!response.ok && response.status !== 422) throw new Error(`Server action failed with HTTP ${response.status}`)
 
-      const { html, revision, clientState, errors = {}, draftChanges, clientCalls = [], events = [], refCalls = [] } = await response.json() as {
+      const { html, revision, redirect, download, clientState, errors = {}, draftChanges, clientCalls = [], events = [], refCalls = [] } = await response.json() as ActionEffects & {
         html?: string, revision: number, refCalls?: RefCall[], clientState: State, errors?: ValidationErrors, draftChanges?: DraftChange[], clientCalls?: ClientCall[],
         events?: ComponentEvent[],
       }
@@ -284,6 +327,7 @@ export default defineNuxtPlugin((app) => {
         scanBindings(root, true)
       }
       if (response.ok) {
+        if (root.hasAttribute('data-server-session')) invalidateSessionIslands()
         for (const [key, group] of submittedFiles ?? []) {
           if (current.files.get(key) === group) current.files.delete(key)
         }
@@ -297,6 +341,16 @@ export default defineNuxtPlugin((app) => {
           void Promise.resolve(app.runWithContext(() => script(...args))).catch(console.error)
         } catch (error) {
           console.error(error)
+        }
+      }
+      if (response.ok && download) saveDownload(download)
+      if (response.ok && redirect && revision === current.revision) {
+        const { url, replace, external } = redirect
+        if (external) {
+          if (replace) window.location.replace(url)
+          else window.location.assign(url)
+        } else {
+          await (replace ? router.replace(url) : router.push(url))
         }
       }
     }).catch((error: unknown) => {
@@ -479,12 +533,31 @@ export default defineNuxtPlugin((app) => {
     }
   }
 
+  const models = new WeakMap<HTMLElement, { parent: Instance, child: Instance, stop(): void }>()
+  function bindModel(root: HTMLElement) {
+    const owner = root.parentElement?.closest<HTMLElement>(rootSelector)
+    if (!owner?.dataset.serverState || !root.dataset.serverState) return
+    const parent = getInstance(owner, owner.dataset.serverState)
+    const child = getInstance(root, root.dataset.serverState)
+    const mounted = models.get(root)
+    if (mounted?.parent === parent && mounted.child === child) return
+    mounted?.stop()
+    const dispose = linkModels(root, parent, child, path => scheduleLive(parent, path))
+    models.set(root, { parent, child, stop() {
+      dispose()
+      models.delete(root)
+    } })
+  }
+
   function scanBindings(parent: Document | Element, refresh = false) {
     if (parent instanceof HTMLElement && parent.matches(listSelector)) bindList(parent)
     for (const list of parent.querySelectorAll<HTMLElement>(listSelector)) bindList(list)
 
     if (parent instanceof HTMLElement && parent.matches(childSelector)) bindChild(parent)
     for (const child of parent.querySelectorAll<HTMLElement>(childSelector)) bindChild(child)
+
+    if (parent instanceof HTMLElement && parent.matches(modelSelector)) bindModel(parent)
+    for (const root of parent.querySelectorAll<HTMLElement>(modelSelector)) bindModel(root)
 
     if (parent instanceof Element && parent.matches(eventSelector)) bindEvents(parent, refresh)
     for (const element of parent.querySelectorAll(eventSelector)) bindEvents(element, refresh)
@@ -502,6 +575,8 @@ export default defineNuxtPlugin((app) => {
         }
         for (const node of record.removedNodes) {
           if (!(node instanceof Element) || node.isConnected) continue
+          if (node instanceof HTMLElement) models.get(node)?.stop()
+          for (const child of node.querySelectorAll<HTMLElement>(modelSelector)) models.get(child)?.stop()
           listeners.get(node)?.stop()
           for (const child of node.querySelectorAll(eventSelector)) listeners.get(child)?.stop()
           if (node instanceof HTMLElement && lists.has(node)) unmountList(node)
