@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import ts from 'typescript'
 import { serverEventPlugin } from '../src/server-event-transform.ts'
 import { createLifecycle } from '../src/runtime/server/lifecycle.ts'
 import { bindAutomaticActions } from '../src/runtime/automatic-actions.client.ts'
@@ -8,6 +10,23 @@ function compile(script, template) {
   const plugin = serverEventPlugin(new Map(), () => new Map(), new Map(), () => false)
   return plugin.transform(`<script setup>${script}</script><template>${template}</template>`, 'Example.server.vue')?.code
 }
+
+test('Vue SSR action imports stay independent of Nitro even through shared modules', () => {
+  // Production tree shaking can hide imports that Nuxt rejects in development.
+  const visited = new Set()
+  function check(file) {
+    if (visited.has(file.href)) return
+    visited.add(file.href)
+    const { outputText } = ts.transpileModule(readFileSync(file, 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ESNext },
+    })
+    for (const { fileName } of ts.preProcessFile(outputText).importedFiles) {
+      assert.doesNotMatch(fileName, /^(nuxt\/server|nitro)(\/|$)/, `${file.pathname} imports ${fileName}`)
+      if (fileName.startsWith('.')) check(new URL(fileName.replace(/\.js$/, '.ts'), file))
+    }
+  }
+  check(new URL('../src/runtime/server/actions.ts', import.meta.url))
+})
 
 test('standalone hooks and subscriptions work without template events and respect local names', () => {
   assert.match(compile('onInit(() => {})', '<div />'), /const \{ onInit \}/)

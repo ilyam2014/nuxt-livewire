@@ -12,8 +12,7 @@ import { createActionEffects } from './effects.js'
 import { createLifecycle } from './lifecycle.js'
 import { getInspector } from './inspection.js'
 import { actionRenderKey, type ActionRender, type ClientCall, type DraftChange, type RefCall } from './snapshots.js'
-import { resolveSession, persistSession } from './session.js'
-import { useSnapshotStorage } from './storage.js'
+import { getLivewireContext } from './request-context.js'
 import { FormValidationError, validate } from './validation.js'
 
 type ClientState = Record<string, { value: unknown }>
@@ -58,6 +57,7 @@ export function useServerActions(deferChanges = false, models: Record<string, st
     }
   }
 
+  const livewire = getLivewireContext(event.context)
   Object.assign(errors, resume?.previous.errors)
   const id = resume?.id ?? crypto.randomUUID()
   const initial = resume ? JSON.parse(resume.previous.values) as unknown[] : []
@@ -87,7 +87,7 @@ export function useServerActions(deferChanges = false, models: Record<string, st
     get lockedNames() { return locked.size ? JSON.stringify([...locked]) : undefined },
     get hasSession() { return scope.session ? 'true' : undefined },
     async restoreSession() {
-      const session = await resolveSession(event.context)
+      const session = await livewire.resolveSession()
       if (resume && session.id !== resume.previous.sessionId) throw createError({ status: 403 })
       scope.session = { ...session, fields: new Map() }
     },
@@ -253,8 +253,8 @@ export function useServerActions(deferChanges = false, models: Record<string, st
           clientCalls: calls, events: lifecycle.events, validationFailed: !!validation,
         }
       } else {
-        if (scope.session) await persistSession(scope.session.id, sessionChanges)
-        if (snapshot.actions.length || snapshot.liveKeys.length) await useSnapshotStorage().create(id, { route, snapshot })
+        if (scope.session) await livewire.persistSession(scope.session.id, sessionChanges)
+        if (snapshot.actions.length || snapshot.liveKeys.length) await livewire.createSnapshot(id, { route, snapshot })
       }
     },
   }

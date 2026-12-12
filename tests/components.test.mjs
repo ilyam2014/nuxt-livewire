@@ -6,8 +6,8 @@ process.env.NUXT_PLAYGROUND_DATABASE_PATH = ':memory:'
 
 if (process.env.LIVEWIRE_TEST_REDIS_URL) {
   after(async () => {
-    const { useKV } = await import('../playground/.output/server/index.mjs')
-    await useKV().dispose()
+    const { useNitroHooks } = await import('../playground/.output/server/index.mjs')
+    await useNitroHooks().callHook('close')
   })
 }
 

@@ -7,6 +7,7 @@ import { onBeforeUnmount, onBeforeUpdate, onMounted, onServerPrefetch, ref, useA
 import { useRequestEvent } from 'nuxt/app'
 import sessionIslands from '#server-session-islands'
 import { NuxtIsland } from '#components'
+import { getLivewireContext } from './server/request-context.js'
 import { stableIslandProps } from './model-props.js'
 
 defineOptions({ inheritAttrs: false })
@@ -15,8 +16,7 @@ const props = defineProps<{ livewireName: IslandName, livewireMode: 'lazy' | 'de
 // Establish one cookie on the HTML response before parallel lazy requests start.
 if (import.meta.server && sessionIslands.has(props.livewireName)) {
   const event = useRequestEvent()
-  const resolve = event && Reflect.get(event.context, Symbol.for('nuxt-livewire.resolve-session'))
-  if (resolve) onServerPrefetch(() => resolve())
+  if (event) onServerPrefetch(() => getLivewireContext(event.context).resolveSession())
 }
 const attrs = useAttrs()
 const host = ref<HTMLElement>()

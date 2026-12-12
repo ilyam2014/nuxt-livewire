@@ -5,7 +5,7 @@ import { runStreamableAction } from './stream.js'
 import { getInspector } from './inspection.js'
 import { readActionBody } from './request-body.js'
 import { actionRenderKey, type ActionRender } from './snapshots.js'
-import { persistSession, resolveSession, sessionResolver } from './session.js'
+import { getLivewireContext, requestContextKey } from './request-context.js'
 import { useSnapshotStorage } from './storage.js'
 
 export default defineHandler(async (event) => {
@@ -41,9 +41,10 @@ async function execute(event: RequestEvent, send: (chunk: StreamChunk) => void) 
 
   const base = useRuntimeConfig().app.baseURL
   const baseURL = base.startsWith('/') ? base.replace(/\/$/, '') : ''
+  const livewire = getLivewireContext(event.context)
   const parallel = body?.parallel === true
   const result = await useSnapshotStorage().update(id, async ({ route, snapshot }, acquire) => {
-    if (snapshot.sessionId && (await resolveSession(event.context)).id !== snapshot.sessionId) throw createError({ status: 403 })
+    if (snapshot.sessionId && (await livewire.resolveSession()).id !== snapshot.sessionId) throw createError({ status: 403 })
     if (snapshot.lockedKeys?.some(key => Object.hasOwn(changes, key))) throw createError({ status: 403 })
     if (island !== undefined && !snapshot.islands?.includes(island)) throw createError({ status: 400 })
     const allowedParallel = action !== null && !!snapshot.parallel?.includes(action)
@@ -64,11 +65,9 @@ async function execute(event: RequestEvent, send: (chunk: StreamChunk) => void) 
       id, action, island, background: parallel || body?.background === true, route, previous: snapshot,
       changes: changes as Record<string, unknown>, args, files,
     }
-    const response = await serverFetch(baseURL + route, { headers }, {
-      nuxt: { '~internal': true },
-      [actionRenderKey]: render,
-      [sessionResolver]: Reflect.get(event.context, sessionResolver),
-    })
+    const context = { nuxt: { '~internal': true }, [actionRenderKey]: render }
+    Reflect.set(context, requestContextKey, livewire)
+    const response = await serverFetch(baseURL + route, { headers }, context)
     if (render.conflict) throw createError({ status: 409 })
     if (!response.ok) throw createError({ status: response.status })
 
@@ -80,7 +79,7 @@ async function execute(event: RequestEvent, send: (chunk: StreamChunk) => void) 
   if (!result) throw createError({ status: 404 })
   if (result === 'busy') throw createError({ status: 409 })
   if (result.snapshot.sessionId && result.sessionChanges && !result.validationFailed) {
-    await persistSession(result.snapshot.sessionId, result.sessionChanges)
+    await livewire.persistSession(result.snapshot.sessionId, result.sessionChanges)
   }
   return {
     cookies: result.cookies,
